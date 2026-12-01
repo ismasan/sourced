@@ -138,6 +138,21 @@ RSpec.describe Sourced::Store do
       expect { store.install! }.not_to raise_error
     end
 
+    it 'indexes messages by the instant they were created at, across UTC offsets' do
+      at = ->(iso) { StoreTestMessages::DeviceRegistered.new(payload: { device_id: 'dev-1', name: 'A' }, created_at: Time.iso8601(iso)) }
+      store.append([
+        at.('2026-12-01T14:30:00+01:00'), # 13:30Z
+        at.('2026-12-01T13:45:00+00:00'), # 13:45Z
+        at.('2026-12-01T13:00:00-01:00')  # 14:00Z
+      ])
+      by_time = "SELECT position FROM sourced_messages WHERE unixepoch(created_at, 'subsec') >= ? ORDER BY unixepoch(created_at, 'subsec')"
+      from = Time.iso8601('2026-12-01T13:40:00Z').to_f
+
+      plan = db.fetch("EXPLAIN QUERY PLAN #{by_time}", from).map { |row| row[:detail] }
+      expect(plan.join("\n")).to include('USING COVERING INDEX idx_sourced_ccc_created_at')
+      expect(db.fetch(by_time, from).map { |row| row[:position] }).to eq([2, 3])
+    end
+
     it 'is a no-op for a store built with install_tables: false' do
       fresh_db = Sequel.sqlite
       fresh_store = Sourced::Store.new(fresh_db, install_tables: false)

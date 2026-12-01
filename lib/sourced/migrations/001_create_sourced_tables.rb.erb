@@ -23,6 +23,10 @@ Sequel.migration do
 
       index :message_type, name: 'idx_<%= prefix %>_ccc_message_type'
       index :correlation_id, name: 'idx_<%= prefix %>_ccc_correlation_id'
+      # When messages were recorded to happen, as an instant: created_at is
+      # stored with its writer's UTC offset, so the strings don't sort across
+      # offsets. Queries must use this exact expression to use the index.
+      index Sequel.lit("unixepoch(created_at, 'subsec')"), name: 'idx_<%= prefix %>_ccc_created_at'
     end
 
     create_table?(:<%= key_pairs_table %>) do
