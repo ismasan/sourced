@@ -518,7 +518,7 @@ module Sourced
     # dashboard (see {Search}).
     #
     # @return [Search]
-    def search = @search ||= Search.new(db, installer)
+    def search = @search ||= Search.new(db, installer, decode: method(:deserialize))
 
     # Paginate the global event log in position order.
     #
