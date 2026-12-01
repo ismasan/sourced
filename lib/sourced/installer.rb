@@ -12,6 +12,9 @@ module Sourced
     # Table prefixes are interpolated into table names, so they must be identifiers
     TablePrefix = Types::String[/\A[a-zA-Z_]\w*\z/]
 
+    # The table and index name prefix.
+    attr_reader :prefix
+
     attr_reader :messages_table, :key_pairs_table, :message_key_pairs_table,
                 :scheduled_messages_table, :consumer_groups_table, :offsets_table,
                 :offset_key_pairs_table, :workers_table, :snapshots_table
@@ -61,7 +64,7 @@ module Sourced
 
     private
 
-    attr_reader :db, :logger, :prefix
+    attr_reader :db, :logger
 
     def migration
       @migration ||= eval(rendered_migration) # rubocop:disable Security/Eval

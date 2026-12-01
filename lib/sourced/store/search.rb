@@ -2,6 +2,7 @@
 
 require 'json'
 require 'time'
+require 'sourced/store/search/query'
 
 module Sourced
   class Store
@@ -25,6 +26,21 @@ module Sourced
       # {#key_values} ranks values by recency only when a prefix matches at
       # most this many: each candidate costs an index probe.
       RECENT_CANDIDATES_CAP = 5000
+
+      # A group's matches are read from its smallest condition (a key pair,
+      # its run or its types) and sorted by time when that condition has at
+      # most this many messages. Otherwise they're looked for among the
+      # newest {TIME_WINDOW} messages (by the created_at index), which holds
+      # enough of them when they're dense; when it doesn't (ex. a big import
+      # dated long ago), the smallest condition's messages are sorted anyway.
+      DRIVER_SORT_CAP = 2000
+
+      # How many of the newest messages a group with only big conditions is
+      # first looked for in (see {DRIVER_SORT_CAP}).
+      TIME_WINDOW = 20_000
+
+      # A message's created_at instant, as the created_at index has it.
+      CREATED_AT = "unixepoch(m.created_at, 'subsec')"
 
       ORDERS = %i[value recent].freeze
 
@@ -81,6 +97,9 @@ module Sourced
         @key_pairs_table = tables.key_pairs_table
         @message_key_pairs_table = tables.message_key_pairs_table
         @decode = decode
+        @created_at_index = "idx_#{tables.prefix}_ccc_created_at"
+        @correlation_index = "idx_#{tables.prefix}_ccc_correlation_id"
+        @message_type_index = "idx_#{tables.prefix}_ccc_message_type"
       end
 
       # The names of the keys messages are indexed by (references and tags),
@@ -159,7 +178,238 @@ module Sourced
         )
       end
 
+      # A page of the messages +query+ matches, newest first by created_at,
+      # then position. With +before:+, the page older than a cursor or
+      # time; with +after:+, the page newer than it (still newest first).
+      # Jump to a time with +before: time+.
+      #
+      # @param query [Query]
+      # @param before [Cursor, Time, nil]
+      # @param after [Cursor, Time, nil]
+      # @param limit [Integer]
+      # @return [Page]
+      # @raise [ArgumentError] for an invalid query, or both +before:+ and +after:+
+      def page(query, before: nil, after: nil, limit: 50)
+        raise ArgumentError, "invalid query: #{query.errors.inspect}" unless query.valid?
+        raise ArgumentError, 'pass before: or after:, not both' if before && after
+
+        groups = plan_groups(query)
+        cursor = to_cursor(before || after)
+        direction = after ? :asc : :desc
+        found = matching(groups, query, cursor:, direction:, limit: limit + 1)
+        more = found.size > limit
+        found = found.first(limit)
+        found.reverse! if direction == :asc
+
+        newest = found.first && Cursor.new(at_ms: found.first[:at_ms], position: found.first[:position])
+        oldest = found.last && Cursor.new(at_ms: found.last[:at_ms], position: found.last[:position])
+        # The side the page was read towards is known from the extra row; the
+        # other side is probed, except for the first page (nothing is newer).
+        older = if direction == :desc
+                  oldest if more
+                else
+                  from = oldest || cursor
+                  from if any?(groups, query, from, :desc)
+                end
+        newer = if direction == :asc
+                  newest if more
+                elsif cursor
+                  from = newest || cursor
+                  from if any?(groups, query, from, :asc)
+                end
+
+        Page.new(rows: rows_at(found.map { |f| f[:position] }), older:, newer:)
+      end
+
       private
+
+      # A group's plan: its key pair ids, and the condition with the fewest
+      # messages (+driver+, nil for a group with no conditions) and whether
+      # it has at most {DRIVER_SORT_CAP} (+small+).
+      GroupPlan = Data.define(:key_pair_ids, :types, :correlation_id, :driver, :small)
+
+      # A plan per group that can match something (one with a key pair that
+      # was never indexed can't). No groups is one group matching everything.
+      def plan_groups(query)
+        groups = query.groups.empty? ? [Group.new] : query.groups
+        pairs = groups.flat_map { |g| g.keys.map { |name, value| [name.to_s, value.to_s] } }.uniq
+        ids = key_pair_ids(pairs)
+
+        groups.filter_map do |group|
+          kp_ids = group.keys.map { |name, value| ids[[name.to_s, value.to_s]] }
+          next if kp_ids.include?(nil)
+
+          plan = GroupPlan.new(key_pair_ids: kp_ids.uniq, types: group.types, correlation_id: group.correlation_id, driver: nil, small: false)
+          driver, count = smallest_condition(plan)
+          plan.with(driver:, small: !driver.nil? && count <= DRIVER_SORT_CAP)
+        end
+      end
+
+      def key_pair_ids(pairs)
+        return {} if pairs.empty?
+
+        clauses = pairs.map { |name, value| "(name = #{@db.literal(name)} AND value = #{@db.literal(value)})" }
+        @db.fetch("SELECT id, name, value FROM #{@key_pairs_table} WHERE #{clauses.join(' OR ')}")
+          .to_h { |row| [[row[:name], row[:value]], row[:id]] }
+      end
+
+      # The group's condition with the fewest messages, and their count (up
+      # to {DRIVER_SORT_CAP} + 1), in one query; nil without conditions.
+      def smallest_condition(plan)
+        candidates = plan.key_pair_ids.map { |id| [[:key_pair, id], "SELECT 1 FROM #{@message_key_pairs_table} WHERE key_pair_id = #{@db.literal(id)}"] }
+        if plan.correlation_id
+          candidates << [[:correlation], "SELECT 1 FROM #{@messages_table} WHERE correlation_id = #{@db.literal(plan.correlation_id)}"]
+        end
+        candidates << [[:types], "SELECT 1 FROM #{@messages_table} WHERE message_type IN #{@db.literal(plan.types)}"] if plan.types.any?
+        return if candidates.empty?
+
+        sql = candidates.map.with_index do |(_, rows), i|
+          "SELECT #{i} AS i, (SELECT COUNT(*) FROM (#{rows} LIMIT #{DRIVER_SORT_CAP + 1})) AS count"
+        end.join(' UNION ALL ')
+        best = @db.fetch(sql).min_by { |row| row[:count] }
+        [candidates[best[:i]].first, best[:count]]
+      end
+
+      def to_cursor(value)
+        case value
+        in nil | Cursor then value
+        in Time
+          at_ms = @db.get(Sequel.lit("CAST(round(unixepoch(?, 'subsec') * 1000) AS INTEGER)", value.iso8601(6)))
+          Cursor.new(at_ms:, position: nil)
+        else
+          raise ArgumentError, "expected a Cursor or a Time, got #{value.inspect} (see Cursor.parse)"
+        end
+      end
+
+      # +{position:, ts:}+ of the first +limit+ matches past +cursor+ in
+      # +direction+ (+:desc+: older, newest first; +:asc+: newer, oldest
+      # first). Each group is read and limited on its own, then merged.
+      def matching(groups, query, cursor:, direction:, limit:)
+        dir = direction == :desc ? 'DESC' : 'ASC'
+        found = groups.flat_map { |plan| group_matches(plan, query, cursor, dir, limit) }.uniq { |f| f[:position] }
+        found.sort_by! { |f| [f[:ts], f[:position]] }
+        found.reverse! if direction == :desc
+        found.first(limit)
+      end
+
+      def any?(groups, query, cursor, direction) = matching(groups, query, cursor:, direction:, limit: 1).any?
+
+      # A group's first +limit+ matches: read from its small condition, or
+      # looked for among the newest {TIME_WINDOW} messages and, when that
+      # doesn't fill the limit, read from its smallest condition anyway.
+      def group_matches(plan, query, cursor, dir, limit)
+        return fetch_matches(group_sql(plan, query, cursor, dir, limit, driver: plan.driver)) if plan.driver.nil? || plan.small
+
+        windowed = fetch_matches(group_sql(plan, query, cursor, dir, limit, driver: nil, window: TIME_WINDOW))
+        return windowed if windowed.size >= limit || window_covers_all?(query, cursor, dir)
+
+        fetch_matches(group_sql(plan, query, cursor, dir, limit, driver: plan.driver))
+      end
+
+      # Whether the window held every message within the time bounds past
+      # the cursor (ex. near either end), so its matches are all there are.
+      def window_covers_all?(query, cursor, dir)
+        sql = <<~SQL
+          SELECT COUNT(*) AS count FROM (
+            SELECT 1 FROM #{@messages_table} m INDEXED BY #{@created_at_index}
+            #{where(time_bounds(query, cursor, dir))}
+            LIMIT #{Integer(TIME_WINDOW) + 1}
+          )
+        SQL
+        @db.fetch(sql).get(:count) <= TIME_WINDOW
+      end
+
+      def time_bounds(query, cursor, dir)
+        bounds = []
+        bounds << "#{CREATED_AT} >= unixepoch(#{@db.literal(query.from.iso8601(6))}, 'subsec')" if query.from
+        bounds << "#{CREATED_AT} < unixepoch(#{@db.literal(query.to.iso8601(6))}, 'subsec')" if query.to
+        bounds << cursor_sql(cursor, dir) if cursor
+        bounds
+      end
+
+      # +ts+ is the instant SQLite computes, a whole number of milliseconds
+      # over 1000.0, so +at_ms+ recovers that number exactly.
+      def fetch_matches(sql)
+        @db.fetch(sql).map { |row| { position: row[:position], ts: row[:ts], at_ms: (row[:ts] * 1000).round } }
+      end
+
+      # SQL for a group's matches, read from +driver+ (nil: the created_at
+      # index), or from the newest +window+ messages past the cursor.
+      def group_sql(plan, query, cursor, dir, limit, driver:, window: nil)
+        bounds = time_bounds(query, cursor, dir)
+
+        conditions = []
+        conditions << "m.message_type IN #{@db.literal(plan.types)}" if plan.types.any?
+        conditions << "m.correlation_id = #{@db.literal(plan.correlation_id)}" if plan.correlation_id
+        plan.key_pair_ids.each do |id|
+          next if driver == [:key_pair, id]
+
+          conditions << <<~SQL.chomp
+            EXISTS (SELECT 1 FROM #{@message_key_pairs_table} x WHERE x.message_position = m.position AND x.key_pair_id = #{@db.literal(id)})
+          SQL
+        end
+
+        if window
+          return <<~SQL
+            SELECT w.position AS position, w.ts AS ts FROM (
+              SELECT m.position AS position, #{CREATED_AT} AS ts FROM #{@messages_table} m INDEXED BY #{@created_at_index}
+              #{where(bounds)}
+              ORDER BY #{CREATED_AT} #{dir}, m.position #{dir}
+              LIMIT #{Integer(window)}
+            ) w CROSS JOIN #{@messages_table} m ON m.position = w.position
+            #{where(conditions)}
+            ORDER BY w.ts #{dir}, w.position #{dir}
+            LIMIT #{Integer(limit)}
+          SQL
+        end
+
+        from = case driver
+               in [:key_pair, id]
+                 bounds.unshift("d.key_pair_id = #{@db.literal(id)}")
+                 "#{@message_key_pairs_table} d CROSS JOIN #{@messages_table} m ON m.position = d.message_position"
+               in [:correlation] then "#{@messages_table} m INDEXED BY #{@correlation_index}"
+               in [:types] then "#{@messages_table} m INDEXED BY #{@message_type_index}"
+               in nil then "#{@messages_table} m INDEXED BY #{@created_at_index}"
+               end
+
+        <<~SQL
+          SELECT m.position AS position, #{CREATED_AT} AS ts FROM #{from}
+          #{where(bounds + conditions)}
+          ORDER BY #{CREATED_AT} #{dir}, m.position #{dir}
+          LIMIT #{Integer(limit)}
+        SQL
+      end
+
+      def where(conditions) = conditions.empty? ? '' : "WHERE #{conditions.join(' AND ')}"
+
+      # Past +cursor+ in +dir+. The bare bound on the instant comes first so
+      # the created_at index starts its range there. A cursor without a
+      # position (a time) excludes its instant going back and includes it
+      # going forward.
+      def cursor_sql(cursor, dir)
+        # The division SQLite makes for the index expression, so equal
+        # instants compare equal (no decimal literal parsed back to a double).
+        at = "(#{Integer(cursor.at_ms)} / 1000.0)"
+        if cursor.position.nil?
+          return dir == 'DESC' ? "#{CREATED_AT} < #{at}" : "#{CREATED_AT} >= #{at}"
+        end
+
+        position = @db.literal(cursor.position)
+        if dir == 'DESC'
+          "#{CREATED_AT} <= #{at} AND (#{CREATED_AT} < #{at} OR m.position < #{position})"
+        else
+          "#{CREATED_AT} >= #{at} AND (#{CREATED_AT} > #{at} OR m.position > #{position})"
+        end
+      end
+
+      def rows_at(positions)
+        return [] if positions.empty?
+
+        by_position = @db.fetch("SELECT #{ROW_COLUMNS} FROM #{@messages_table} WHERE position IN #{@db.literal(positions)}")
+                         .to_h { |row| [row[:position], to_row(row)] }
+        # A message deleted since its position was read (ex. by a queue) is left out.
+        positions.filter_map { |position| by_position[position] }
+      end
 
       # Distinct values of a column, one index probe each (a loose index
       # scan: +SELECT DISTINCT+ reads every index entry), as +value+.
