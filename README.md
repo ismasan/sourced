@@ -253,6 +253,97 @@ store.read_all(limit: 20).to_enum.lazy.select { |m|
 }.first(5)
 ```
 
+### Searching the log
+
+`store.search` holds read-only queries for finding messages, for tools like an admin dashboard. They read what's stored (indexed keys, message types, correlation ids, `created_at`), never what message classes declare, so they find tags, and messages whose class no longer exists. Search isn't part of the store interface the runtime uses.
+
+#### Keys, values and types
+
+```ruby
+search = store.search
+
+search.key_names      # => ["course_id", "user_id"] (references and tags)
+search.message_types  # => ["courses.created", "courses.user_joined"]
+
+# Values starting with a prefix, with message counts (capped at 1000) and the newest position
+search.key_values('course_id', prefix: 'c1', limit: 10)
+# => [#<data KeyValue name="course_id", value="c1", count=12, count_capped=false, last_position=4211>,
+#     #<data KeyValue name="course_id", value="c10", count=3, ...>]
+
+# Most recently used first (when the prefix matches at most 5000 values)
+search.key_values('course_id', prefix: 'c1', order: :recent)
+```
+
+#### Finding what an id is
+
+`locate` takes any pasted string and reports what it is: a message id, a position, a correlation id, a value under any key, or a message type.
+
+```ruby
+location = search.locate('3f0ecca…')
+location.message       # => Row for the message with that id, or nil
+location.run           # => Matches(count:, count_capped:, first_position:, last_position:) correlated under it
+location.caused        # => Matches for the messages it directly caused
+location.keys          # => [KeyValue(name: "course_id", value: "3f0ecca…", count: 9, …)]
+location.at_position   # => Row at that position, for a number
+location.message_type  # => the string, when messages of that type exist
+location.empty?
+```
+
+A `Row` is a stored message as stored: `position`, `message_id`, `message_type`, `causation_id`, `correlation_id`, `payload` / `metadata` / `tags` (parsed JSON), `created_at`, and `message`, the decoded message, or nil when its type isn't registered or it no longer fits its class.
+
+#### Querying and paging
+
+A `Search::Query` is plain data: groups, ORed together, each matching messages that carry all of its key pairs, of one of its types, in its run; and a `created_at` range for the whole query. Results are ordered by `created_at`, newest first, then by position.
+
+```ruby
+query = Sourced::Store::Search::Query.new(
+  groups: [
+    { keys: { course_id: 'c1' }, types: ['courses.created', 'courses.user_joined'] },
+    { keys: { user_id: 'u5' } },
+    { correlation_id: '3f0ecca…' }
+  ],
+  from: Time.utc(2026, 11, 1),  # created_at >= from
+  to: Time.utc(2026, 12, 1)     # created_at <  to
+)
+
+page = search.page(query, limit: 50)
+page.rows   # => [Row, ...]
+page.older  # => Cursor to the next older page, or nil
+page.newer  # => Cursor to the next newer page, or nil
+
+search.page(query, before: page.older)                 # older
+search.page(query, after: page.newer)                  # newer (rows still newest first)
+search.page(query, before: Time.utc(2026, 11, 20, 14, 30)) # jump to a time
+
+page.older.to_s                                         # => "1795617000123:312345", for URLs
+Sourced::Store::Search::Cursor.parse(params['before'])
+```
+
+`Query.new` (no groups) matches every message. Decode a query from JSON or form parameters with Plumb's codecs, which cast strings to times and check the shape:
+
+```ruby
+decoder, = Plumb::Codec::JSON.for(Sourced::Store::Search::Query)
+query = decoder.parse(JSON.parse(request_body))
+```
+
+The forms codec takes nested arrays and hashes, not blank strings, so drop empty parameters first.
+
+#### Counts and facets
+
+```ruby
+count = search.count(query)
+count.count    # => 142 (capped at 10,000)
+count.capped   # => false
+count.groups   # => [GroupCount(count: 120, capped: false), ...] each group on its own, in order
+
+facets = search.facets(query, by: :type)          # or by: 'user_id', any key name
+facets.counts  # => [FacetCount(value: "courses.user_joined", count: 98), ...] most first
+facets.window  # => how many matches were counted (up to 5000 of the newest)
+facets.sampled # => true when the query matches more than that
+```
+
+Every search reads indexes: each group is read from its smallest condition (a key, its types, its run, or the time range) and checked against the rest. Times compare at millisecond precision, through the messages' `created_at` index (`unixepoch(created_at, 'subsec')`, from the installation migration).
+
 ## Reactors
 
 Sourced provides four reactor base classes that share the same lifecycle (claim → evolve → handle → append → ack) and the same consumer-group machinery:
