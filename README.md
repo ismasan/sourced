@@ -289,7 +289,7 @@ location.message_type  # => the string, when messages of that type exist
 location.empty?
 ```
 
-A `Row` is a stored message as stored: `position`, `message_id`, `message_type`, `causation_id`, `correlation_id`, `payload` / `metadata` / `tags` (parsed JSON), `created_at`, and `message`, the decoded message, or nil when its type isn't registered or it no longer fits its class.
+A `Row` is a stored message as stored: `position`, `message_id`, `message_type`, `causation_id`, `correlation_id`, `payload` / `metadata` / `tags` (parsed JSON), `created_at`, `keys` (the key names and values it's indexed under, as stored: references and tags, so a dashboard can offer them as filters even for messages without a class), and `message`, the decoded message, or nil when its type isn't registered or it no longer fits its class.
 
 #### Querying and paging
 

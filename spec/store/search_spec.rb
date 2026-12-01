@@ -286,12 +286,30 @@ RSpec.describe Sourced::Store::Search do
       expect(row).to have_attributes(message_type: 'search_spec.gone', payload: { 'a' => 1 }, message: nil)
     end
 
+    it "gives a row the keys it's indexed under, without a class to read them from" do
+      position = db[:sourced_messages].insert(
+        message_id: 'gone-2', message_type: 'search_spec.gone', causation_id: 'gone-2', correlation_id: 'gone-2',
+        payload: '{"a":1}', created_at: Time.now.iso8601(6)
+      )
+      key_pair = db[:sourced_key_pairs].insert(name: 'legacy_id', value: 'l1')
+      db[:sourced_message_key_pairs].insert(message_position: position, key_pair_id: key_pair)
+
+      expect(search.locate('gone-2').message.keys).to eq('legacy_id' => 'l1')
+    end
+
+    it "gives the located message's row its keys" do
+      msg = uploaded('d1', 'u1')
+      store.append(msg)
+
+      expect(search.locate(msg.id).message.keys).to eq('document_id' => 'd1', 'user_id' => 'u1')
+    end
+
     it 'looks every kind of id up by an index' do
       cmd = uploaded('d1')
       store.append([cmd, cmd.correlate(approved('d1'))])
 
       plans = queries { search.locate(cmd.id) }.map { |sql, *args| plan(sql, *args) }.join("\n")
-      expect(plans).not_to match(/^SCAN (?!CONSTANT ROW|names|found|\(|top)/)
+      expect(plans).not_to match(/^SCAN (?!CONSTANT ROW|j VIRTUAL TABLE|names|found|\(|top)/)
       expect(plans).to include('sqlite_autoindex_sourced_messages_1 (message_id=?)')
       expect(plans).to include('idx_sourced_ccc_correlation_id (correlation_id=?)')
       expect(plans).to include('idx_sourced_ccc_key_pair_nv (name=? AND value=?)')
@@ -319,6 +337,18 @@ RSpec.describe Sourced::Store::Search do
       expect(page.rows.first).to be_a(described_class::Row)
       expect(page.rows.first.message).to be_a(SearchSpecMessages::DocumentUploaded)
       expect([page.older, page.newer]).to eq([nil, nil])
+    end
+
+    it "gives each row the keys it's indexed under, tags included, in name order, in one indexed query" do
+      store.append([at(1, uploaded('d1', 'u1')), at(2, approved('d2').with_tags(region: 'eu'))])
+
+      sqls = queries { @page = search.page(query) }
+      expect(@page.rows.map(&:keys)).to eq([{ 'document_id' => 'd2', 'region' => 'eu' }, { 'document_id' => 'd1', 'user_id' => 'u1' }])
+
+      keys_sql = sqls.map(&:first).select { |sql| sql.include?('json_each') }
+      expect(keys_sql.size).to eq(1)
+      expect(plan(keys_sql.first)).to include('SEARCH mkp USING COVERING INDEX sqlite_autoindex_sourced_message_key_pairs_1 (message_position=?)')
+      expect(plan(keys_sql.first)).to include('SEARCH kp USING INTEGER PRIMARY KEY (rowid=?)')
     end
 
     it 'matches messages carrying every key pair of a group' do

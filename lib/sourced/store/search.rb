@@ -74,12 +74,14 @@ module Sourced
       KeyValue = Data.define(:name, :value, :count, :count_capped, :last_position)
 
       # A stored message as stored: +payload+, +metadata+ and +tags+ parsed
-      # from JSON (String keys), +created_at+ a Time. +message+ is the decoded
-      # {PositionedMessage}, or nil when its type isn't registered in this
-      # process or it no longer fits its class.
+      # from JSON (String keys), +created_at+ a Time, +keys+ the key names and
+      # values it's indexed under (references and tags, whatever its class
+      # declares now; without the message id key), in name order. +message+
+      # is the decoded {PositionedMessage}, or nil when its type isn't
+      # registered in this process or it no longer fits its class.
       Row = Data.define(
         :position, :message_id, :message_type, :causation_id, :correlation_id,
-        :payload, :metadata, :tags, :created_at, :message
+        :payload, :metadata, :tags, :created_at, :keys, :message
       )
 
       # How many messages matched (up to {COUNT_CAP}), and the first and last
@@ -579,8 +581,9 @@ module Sourced
       def rows_at(positions)
         return [] if positions.empty?
 
+        keys = keys_at(positions)
         by_position = @db.fetch("SELECT #{ROW_COLUMNS} FROM #{@messages_table} WHERE position IN #{@db.literal(positions)}")
-                         .to_h { |row| [row[:position], to_row(row)] }
+                         .to_h { |row| [row[:position], to_row(row, keys[row[:position]])] }
         # A message deleted since its position was read (ex. by a queue) is left out.
         positions.filter_map { |position| by_position[position] }
       end
@@ -709,10 +712,26 @@ module Sourced
 
       def row_where(condition, value)
         row = @db.fetch("SELECT #{ROW_COLUMNS} FROM #{@messages_table} WHERE #{condition} LIMIT 1", value).first
-        row && to_row(row)
+        row && to_row(row, keys_at([row[:position]])[row[:position]])
       end
 
-      def to_row(row)
+      # The key pairs each position is indexed under, by position, in one
+      # query: each message's pairs by the (message_position, key_pair_id)
+      # primary key, each pair by id.
+      def keys_at(positions)
+        sql = <<~SQL
+          SELECT mkp.message_position AS position, kp.name AS name, kp.value AS value
+          FROM json_each(#{@db.literal(JSON.dump(positions))}) j
+          CROSS JOIN #{@message_key_pairs_table} mkp ON mkp.message_position = j.value
+          CROSS JOIN #{@key_pairs_table} kp ON kp.id = mkp.key_pair_id
+          WHERE kp.name <> #{@db.literal(IdPartition::KEY)}
+        SQL
+        @db.fetch(sql).all.group_by { |row| row[:position] }.transform_values do |rows|
+          rows.sort_by { |row| row[:name] }.to_h { |row| [row[:name], row[:value]] }
+        end
+      end
+
+      def to_row(row, keys)
         Row.new(
           position: row[:position],
           message_id: row[:message_id],
@@ -723,6 +742,7 @@ module Sourced
           metadata: row[:metadata] ? JSON.parse(row[:metadata]) : {},
           tags: row[:tags] ? JSON.parse(row[:tags]) : {},
           created_at: Time.iso8601(row[:created_at]),
+          keys: keys || {},
           message: decode(row)
         )
       end
