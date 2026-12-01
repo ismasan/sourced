@@ -7,6 +7,7 @@ require 'sourced/inline_notifier'
 require 'sourced/installer'
 require 'sourced/store/message_codec'
 require 'sourced/store/busy_handler'
+require 'sourced/store/search'
 
 module Sourced
   # Wraps a Message with a storage position. Delegates all message methods.
@@ -512,6 +513,12 @@ module Sourced
         rows.size
       end
     end
+
+    # Queries for finding messages in the log, for tools like an admin
+    # dashboard (see {Search}).
+    #
+    # @return [Search]
+    def search = @search ||= Search.new(db, installer)
 
     # Paginate the global event log in position order.
     #
