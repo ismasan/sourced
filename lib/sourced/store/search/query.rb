@@ -57,6 +57,20 @@ module Sourced
       # A page of {Row}s, newest first, with a cursor to the page on either
       # side, nil when nothing is there.
       Page = Data.define(:rows, :older, :newer)
+
+      # A number of matches, up to {RESULT_COUNT_CAP} (+capped+ when more).
+      GroupCount = Data.define(:count, :capped)
+
+      # What {Search#count} found: the query's matches, and each group's
+      # ({GroupCount}s, in the query's order; empty without groups). +capped+
+      # when the query or any group has more than {RESULT_COUNT_CAP}.
+      Count = Data.define(:count, :capped, :groups)
+
+      # What {Search#facets} found: +counts+ ({FacetCount}s, most first)
+      # among the newest +window+ matches, +sampled+ when there are more.
+      Facets = Data.define(:by, :counts, :window, :sampled)
+
+      FacetCount = Data.define(:value, :count)
     end
   end
 end

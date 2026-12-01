@@ -39,6 +39,17 @@ module Sourced
       # first looked for in (see {DRIVER_SORT_CAP}).
       TIME_WINDOW = 20_000
 
+      # A group's conditions are compared by their message counts up to this
+      # many (an index count, ~0.5 ms each), to pick the one to read from.
+      CONDITION_COUNT_CAP = 20_000
+
+      # Matches counted by {#count}, at most: a count of the cap with
+      # +capped+ reads as "10,000+".
+      RESULT_COUNT_CAP = 10_000
+
+      # {#facets} counts within the newest this many matches.
+      FACET_WINDOW = 5000
+
       # A message's created_at instant, as the created_at index has it.
       CREATED_AT = "unixepoch(m.created_at, 'subsec')"
 
@@ -193,7 +204,7 @@ module Sourced
         raise ArgumentError, "invalid query: #{query.errors.inspect}" unless query.valid?
         raise ArgumentError, 'pass before: or after:, not both' if before && after
 
-        groups = plan_groups(query)
+        groups = plan_groups(query).compact
         cursor = to_cursor(before || after)
         direction = after ? :asc : :desc
         found = matching(groups, query, cursor:, direction:, limit: limit + 1)
@@ -221,27 +232,80 @@ module Sourced
         Page.new(rows: rows_at(found.map { |f| f[:position] }), older:, newer:)
       end
 
+      # How many messages +query+ matches, and each of its groups on its own
+      # (in order), each up to {RESULT_COUNT_CAP}. A group costs at most its
+      # smallest condition's messages, or the query's time range's when
+      # that's smaller.
+      #
+      # @param query [Query]
+      # @return [Count]
+      # @raise [ArgumentError] for an invalid query
+      def count(query)
+        raise ArgumentError, "invalid query: #{query.errors.inspect}" unless query.valid?
+
+        range = range_count(query)
+        sqls = plan_groups(query).map { |plan| plan && group_count_sql(plan, query, range) }
+        counts = sqls.map { |sql| sql ? to_count(@db.fetch("SELECT COUNT(*) AS count FROM (#{sql})").get(:count)) : to_count(0) }
+        live = sqls.compact
+        total = case live.size
+                when 0 then to_count(0)
+                when 1 then counts[sqls.index(live.first)]
+                else
+                  # Exact unless a group is capped, and then the union is
+                  # over the cap too.
+                  union = live.map { |sql| "SELECT * FROM (#{sql})" }.join(' UNION ')
+                  to_count(@db.fetch("SELECT COUNT(*) AS count FROM (#{union})").get(:count))
+                end
+
+        Count.new(count: total.count, capped: total.capped, groups: query.groups.empty? ? [] : counts)
+      end
+
+      # Counts per message type (+by: :type+) or per value of a key (+by:+
+      # its name) among up to {FACET_WINDOW} of the newest messages +query+
+      # matches (newest by position, read along an index with no sort by
+      # time), most first. +sampled+ when it matches more than that.
+      #
+      # @param query [Query]
+      # @param by [:type, String, Symbol]
+      # @param limit [Integer] values listed
+      # @return [Facets]
+      # @raise [ArgumentError] for an invalid query
+      def facets(query, by:, limit: 10)
+        raise ArgumentError, "invalid query: #{query.errors.inspect}" unless query.valid?
+
+        found = sample(plan_groups(query).compact, query, FACET_WINDOW + 1)
+        positions = found.first(FACET_WINDOW)
+        Facets.new(
+          by:,
+          counts: positions.empty? ? [] : facet_counts(positions, by, limit),
+          window: positions.size,
+          sampled: found.size > FACET_WINDOW
+        )
+      end
+
       private
 
       # A group's plan: its key pair ids, and the condition with the fewest
-      # messages (+driver+, nil for a group with no conditions) and whether
-      # it has at most {DRIVER_SORT_CAP} (+small+).
-      GroupPlan = Data.define(:key_pair_ids, :types, :correlation_id, :driver, :small)
+      # messages (+driver+, nil for a group with no conditions), their count
+      # (up to {CONDITION_COUNT_CAP} + 1) and whether it's at most
+      # {DRIVER_SORT_CAP} (+small+).
+      GroupPlan = Data.define(:key_pair_ids, :types, :correlation_id, :driver, :driver_count, :small)
 
-      # A plan per group that can match something (one with a key pair that
-      # was never indexed can't). No groups is one group matching everything.
+      # A plan per group, in order, nil for a group that can't match anything
+      # (one with a key pair that was never indexed). No groups is one group
+      # matching everything.
       def plan_groups(query)
         groups = query.groups.empty? ? [Group.new] : query.groups
         pairs = groups.flat_map { |g| g.keys.map { |name, value| [name.to_s, value.to_s] } }.uniq
         ids = key_pair_ids(pairs)
 
-        groups.filter_map do |group|
+        groups.map do |group|
           kp_ids = group.keys.map { |name, value| ids[[name.to_s, value.to_s]] }
           next if kp_ids.include?(nil)
 
-          plan = GroupPlan.new(key_pair_ids: kp_ids.uniq, types: group.types, correlation_id: group.correlation_id, driver: nil, small: false)
+          plan = GroupPlan.new(key_pair_ids: kp_ids.uniq, types: group.types, correlation_id: group.correlation_id, driver: nil, driver_count: nil, small: false)
           driver, count = smallest_condition(plan)
-          plan.with(driver:, small: !driver.nil? && count <= DRIVER_SORT_CAP)
+          plan.with(driver:, driver_count: count, small: !driver.nil? && count <= DRIVER_SORT_CAP)
         end
       end
 
@@ -254,7 +318,7 @@ module Sourced
       end
 
       # The group's condition with the fewest messages, and their count (up
-      # to {DRIVER_SORT_CAP} + 1), in one query; nil without conditions.
+      # to {CONDITION_COUNT_CAP} + 1), in one query; nil without conditions.
       def smallest_condition(plan)
         candidates = plan.key_pair_ids.map { |id| [[:key_pair, id], "SELECT 1 FROM #{@message_key_pairs_table} WHERE key_pair_id = #{@db.literal(id)}"] }
         if plan.correlation_id
@@ -264,7 +328,7 @@ module Sourced
         return if candidates.empty?
 
         sql = candidates.map.with_index do |(_, rows), i|
-          "SELECT #{i} AS i, (SELECT COUNT(*) FROM (#{rows} LIMIT #{DRIVER_SORT_CAP + 1})) AS count"
+          "SELECT #{i} AS i, (SELECT COUNT(*) FROM (#{rows} LIMIT #{Integer(CONDITION_COUNT_CAP) + 1})) AS count"
         end.join(' UNION ALL ')
         best = @db.fetch(sql).min_by { |row| row[:count] }
         [candidates[best[:i]].first, best[:count]]
@@ -337,17 +401,7 @@ module Sourced
       # index), or from the newest +window+ messages past the cursor.
       def group_sql(plan, query, cursor, dir, limit, driver:, window: nil)
         bounds = time_bounds(query, cursor, dir)
-
-        conditions = []
-        conditions << "m.message_type IN #{@db.literal(plan.types)}" if plan.types.any?
-        conditions << "m.correlation_id = #{@db.literal(plan.correlation_id)}" if plan.correlation_id
-        plan.key_pair_ids.each do |id|
-          next if driver == [:key_pair, id]
-
-          conditions << <<~SQL.chomp
-            EXISTS (SELECT 1 FROM #{@message_key_pairs_table} x WHERE x.message_position = m.position AND x.key_pair_id = #{@db.literal(id)})
-          SQL
-        end
+        conditions = group_conditions(plan, driver)
 
         if window
           return <<~SQL
@@ -363,21 +417,141 @@ module Sourced
           SQL
         end
 
-        from = case driver
-               in [:key_pair, id]
-                 bounds.unshift("d.key_pair_id = #{@db.literal(id)}")
-                 "#{@message_key_pairs_table} d CROSS JOIN #{@messages_table} m ON m.position = d.message_position"
-               in [:correlation] then "#{@messages_table} m INDEXED BY #{@correlation_index}"
-               in [:types] then "#{@messages_table} m INDEXED BY #{@message_type_index}"
-               in nil then "#{@messages_table} m INDEXED BY #{@created_at_index}"
-               end
-
+        from, driven = driver_source(driver)
         <<~SQL
           SELECT m.position AS position, #{CREATED_AT} AS ts FROM #{from}
-          #{where(bounds + conditions)}
+          #{where(driven + bounds + conditions)}
           ORDER BY #{CREATED_AT} #{dir}, m.position #{dir}
           LIMIT #{Integer(limit)}
         SQL
+      end
+
+      # The group's conditions on messages +m+, but for the one read from.
+      def group_conditions(plan, driver)
+        conditions = []
+        conditions << "m.message_type IN #{@db.literal(plan.types)}" if plan.types.any?
+        conditions << "m.correlation_id = #{@db.literal(plan.correlation_id)}" if plan.correlation_id
+        plan.key_pair_ids.each do |id|
+          next if driver == [:key_pair, id]
+
+          conditions << <<~SQL.chomp
+            EXISTS (SELECT 1 FROM #{@message_key_pairs_table} x WHERE x.message_position = m.position AND x.key_pair_id = #{@db.literal(id)})
+          SQL
+        end
+        conditions
+      end
+
+      # Where a group's messages +m+ are read from (+driver+, nil for the
+      # created_at index), and the condition selecting a key pair's.
+      def driver_source(driver)
+        case driver
+        in [:key_pair, id]
+          ["#{@message_key_pairs_table} d CROSS JOIN #{@messages_table} m ON m.position = d.message_position",
+           ["d.key_pair_id = #{@db.literal(id)}"]]
+        in [:correlation] then ["#{@messages_table} m INDEXED BY #{@correlation_index}", []]
+        in [:types] then ["#{@messages_table} m INDEXED BY #{@message_type_index}", []]
+        in nil then ["#{@messages_table} m INDEXED BY #{@created_at_index}", []]
+        end
+      end
+
+      # SQL for up to {RESULT_COUNT_CAP} + 1 of a group's matches' positions,
+      # in no order, read from the smaller of its smallest condition and the
+      # query's time range (+range+, see {#range_count}), so the count costs
+      # at most that many messages.
+      def group_count_sql(plan, query, range)
+        positions_sql(plan, query, reads_range?(plan, range) ? nil : plan.driver, limit: RESULT_COUNT_CAP + 1)
+      end
+
+      # How many messages the query's time range holds, up to
+      # {CONDITION_COUNT_CAP} + 1, from the created_at index; nil without one.
+      def range_count(query)
+        return unless query.from || query.to
+
+        @db.fetch(<<~SQL).get(:count)
+          SELECT COUNT(*) AS count FROM (
+            SELECT 1 FROM #{@messages_table} m INDEXED BY #{@created_at_index}
+            #{where(time_bounds(query, nil, 'DESC'))}
+            LIMIT #{Integer(CONDITION_COUNT_CAP) + 1}
+          )
+        SQL
+      end
+
+      # Whether a group is read from the created_at index: it has no
+      # conditions, or the time range holds fewer messages than its
+      # smallest condition.
+      def reads_range?(plan, range) = plan.driver.nil? || (!range.nil? && range < plan.driver_count)
+
+      # SQL for up to +limit+ of a group's matches' positions, read from
+      # +driver+, in its index's order or newest position first. A group of
+      # key pairs alone, with no time range, is read from key pairs only.
+      def positions_sql(plan, query, driver, limit:, newest_first: false)
+        bounds = time_bounds(query, nil, 'DESC')
+        if driver in [:key_pair, id]
+          if bounds.empty? && plan.types.empty? && plan.correlation_id.nil?
+            others = (plan.key_pair_ids - [id]).map do |other|
+              "EXISTS (SELECT 1 FROM #{@message_key_pairs_table} x WHERE x.message_position = d.message_position " \
+                "AND x.key_pair_id = #{@db.literal(other)})"
+            end
+            return <<~SQL
+              SELECT d.message_position AS position FROM #{@message_key_pairs_table} d
+              #{where(["d.key_pair_id = #{@db.literal(id)}", *others])}
+              #{'ORDER BY d.message_position DESC' if newest_first}
+              LIMIT #{Integer(limit)}
+            SQL
+          end
+        end
+
+        from, driven = driver_source(driver)
+        order = (driver in [:key_pair, _]) ? 'd.message_position' : 'm.position'
+        <<~SQL
+          SELECT m.position AS position FROM #{from}
+          #{where(driven + bounds + group_conditions(plan, driver))}
+          #{"ORDER BY #{order} DESC" if newest_first}
+          LIMIT #{Integer(limit)}
+        SQL
+      end
+
+      # Positions of up to +limit+ of the newest matches, a sample to count
+      # facets in: along each group's smallest condition's index, newest
+      # position first, or along the created_at index when the group has no
+      # conditions or the time range is smaller, with no sort.
+      def sample(groups, query, limit)
+        range = range_count(query)
+        groups.flat_map do |plan|
+          sql = if reads_range?(plan, range)
+                  group_sql(plan, query, nil, 'DESC', limit, driver: nil)
+                else
+                  positions_sql(plan, query, plan.driver, limit:, newest_first: true)
+                end
+          @db.fetch(sql).map { |row| row[:position] }
+        end.uniq.sort.reverse.first(limit)
+      end
+
+      def to_count(count) = GroupCount.new(count: [count, RESULT_COUNT_CAP].min, capped: count > RESULT_COUNT_CAP)
+
+      # Counts over the positions found (a JSON array, read with json_each),
+      # per type or per value of the key +name+, most first.
+      def facet_counts(positions, by, limit)
+        json = @db.literal(JSON.dump(positions))
+        sql = if by == :type
+                <<~SQL
+                  SELECT m.message_type AS value, COUNT(*) AS count
+                  FROM json_each(#{json}) j CROSS JOIN #{@messages_table} m ON m.position = j.value
+                  GROUP BY m.message_type
+                SQL
+              else
+                <<~SQL
+                  SELECT kp.value AS value, COUNT(*) AS count
+                  FROM json_each(#{json}) j
+                  CROSS JOIN #{@message_key_pairs_table} mkp ON mkp.message_position = j.value
+                  CROSS JOIN #{@key_pairs_table} kp ON kp.id = mkp.key_pair_id
+                  WHERE kp.name = #{@db.literal(by.to_s)}
+                  GROUP BY kp.value
+                SQL
+              end
+        @db.fetch("#{sql} ORDER BY count DESC, value LIMIT #{Integer(limit)}").map do |row|
+          FacetCount.new(value: row[:value], count: row[:count])
+        end
       end
 
       def where(conditions) = conditions.empty? ? '' : "WHERE #{conditions.join(' AND ')}"

@@ -551,4 +551,124 @@ RSpec.describe Sourced::Store::Search do
       end
     end
   end
+
+  describe '#count' do
+    let(:t0) { Time.utc(2026, 11, 1, 12) }
+
+    def at(seconds, message) = message.with(created_at: t0 + seconds)
+    def query(**attrs) = described_class::Query.new(**attrs)
+    def counted(count, capped = false) = described_class::GroupCount.new(count:, capped:)
+
+    before do
+      store.append([
+        at(1, uploaded('d1', 'u1')), at(2, uploaded('d1', 'u2')), at(3, approved('d1')),
+        at(4, uploaded('d2', 'u1')), at(5, approved('d2'))
+      ])
+    end
+
+    it 'counts every message without groups' do
+      expect(search.count(query)).to eq(described_class::Count.new(count: 5, capped: false, groups: []))
+    end
+
+    it 'counts the matches of the query and of each group, in order' do
+      result = search.count(query(groups: [
+        { keys: { user_id: 'u1' } },
+        { keys: { document_id: 'd1' }, types: ['search_spec.document.approved'] },
+        { keys: { document_id: 'nope' } },
+        { keys: { document_id: 'd1' } }
+      ]))
+
+      expect(result.groups).to eq([counted(2), counted(1), counted(0), counted(3)])
+      expect([result.count, result.capped]).to eq([4, false]) # positions 1, 2, 3, 4
+    end
+
+    it 'counts within the time range' do
+      expect(search.count(query(from: t0 + 2, to: t0 + 5)).count).to eq(3)
+      expect(search.count(query(groups: [{ keys: { document_id: 'd1' } }], from: t0 + 2)).count).to eq(2)
+    end
+
+    it 'caps counts' do
+      stub_const("#{described_class}::RESULT_COUNT_CAP", 2)
+
+      result = search.count(query(groups: [{ keys: { document_id: 'd1' } }, { keys: { document_id: 'd2' } }]))
+      expect(result.groups).to eq([counted(2, true), counted(2, false)])
+      expect([result.count, result.capped]).to eq([2, true])
+    end
+
+    it 'counts what pages list, whichever way groups are read' do
+      store.append((6..40).map { |i| at(i % 9, uploaded("d#{i % 2}", "u#{i % 3}")) })
+      queries = [
+        query,
+        query(groups: [{ keys: { document_id: 'd1', user_id: 'u1' } }, { keys: { user_id: 'u2' } }]),
+        query(groups: [{ types: ['search_spec.document.approved'] }, { keys: { user_id: 'u0' } }], from: t0 + 3, to: t0 + 7)
+      ]
+      listed = queries.map { |q| search.page(q, limit: 1000).rows.size }
+
+      [[2000, 20_000], [1, 20_000], [1, 0]].each do |cap, window|
+        stub_const("#{described_class}::DRIVER_SORT_CAP", cap)
+        stub_const("#{described_class}::TIME_WINDOW", window)
+        expect(queries.map { |q| search.count(q).count }).to eq(listed), "DRIVER_SORT_CAP=#{cap}, TIME_WINDOW=#{window}"
+      end
+    end
+
+    it "reads a group's smallest condition" do
+      plans = queries { search.count(query(groups: [{ keys: { document_id: 'd1', user_id: 'u1' } }])) }
+              .map { |sql, *args| plan(sql, *args) }.join("\n")
+
+      expect(plans).to include('SEARCH d USING COVERING INDEX idx_sourced_ccc_mkp_key (key_pair_id=?)')
+      expect(plans).not_to match(/^SCAN (?!CONSTANT ROW|\()/)
+    end
+  end
+
+  describe '#facets' do
+    let(:t0) { Time.utc(2026, 11, 1, 12) }
+
+    def at(seconds, message) = message.with(created_at: t0 + seconds)
+    def query(**attrs) = described_class::Query.new(**attrs)
+    def counts(facets) = facets.counts.map { |c| [c.value, c.count] }
+
+    before do
+      store.append([
+        at(1, uploaded('d1', 'u1')), at(2, uploaded('d1', 'u2')), at(3, approved('d1')),
+        at(4, uploaded('d2', 'u1')), at(5, approved('d2').with_tags(region: 'eu'))
+      ])
+    end
+
+    it 'counts the matches per type, most first' do
+      facets = search.facets(query(groups: [{ keys: { document_id: 'd1' } }]), by: :type)
+
+      expect(counts(facets)).to eq([['search_spec.document.uploaded', 2], ['search_spec.document.approved', 1]])
+      expect([facets.by, facets.window, facets.sampled]).to eq([:type, 3, false])
+    end
+
+    it "counts the matches per value of a key, tags included, and leaves out those that don't carry it" do
+      expect(counts(search.facets(query, by: 'user_id'))).to eq([['u1', 2], ['u2', 1]])
+      expect(counts(search.facets(query, by: :region))).to eq([['eu', 1]])
+    end
+
+    it 'lists up to the limit' do
+      expect(counts(search.facets(query, by: :document_id, limit: 1))).to eq([['d1', 3]])
+    end
+
+    it 'counts among the newest matches only, saying so' do
+      stub_const("#{described_class}::FACET_WINDOW", 2)
+
+      facets = search.facets(query, by: :document_id)
+      expect(counts(facets)).to eq([['d2', 2]])
+      expect([facets.window, facets.sampled]).to eq([2, true])
+    end
+
+    it 'is empty when nothing matches' do
+      facets = search.facets(query(groups: [{ keys: { document_id: 'nope' } }]), by: :type)
+
+      expect([facets.counts, facets.window, facets.sampled]).to eq([[], 0, false])
+    end
+
+    it "reads each match's key pairs by primary key, never scanning a key's pairs" do
+      plans = queries { search.facets(query, by: 'user_id') }.map { |sql, *args| plan(sql, *args) }.join("\n")
+
+      expect(plans).to include('SEARCH mkp USING COVERING INDEX sqlite_autoindex_sourced_message_key_pairs_1 (message_position=?)')
+      expect(plans).to include('SEARCH kp USING INTEGER PRIMARY KEY (rowid=?)')
+    end
+  end
 end
