@@ -22,7 +22,7 @@ module Sourced
   #     worker_ids_provider: -> { dispatcher.workers.map(&:name) },
   #     logger: logger
   #   )
-  #   reaper.start(task) # reaps right away, then heartbeats and reaps every 30s
+  #   reaper.start(task) # heartbeats and reaps right away, then every 30s
   #   reaper.stop
   class StaleClaimReaper < PeriodicTask
     # @param store [Sourced::Store] the store
@@ -39,8 +39,9 @@ module Sourced
 
     private
 
-    # Reap on startup, for claims left by previously killed workers
-    def first_tick = reap
+    # Heartbeat and reap on startup too: workers are live from their first
+    # claim, and claims left by previously killed workers are released.
+    def first_tick = tick
 
     def tick
       heartbeat

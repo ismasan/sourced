@@ -1057,22 +1057,22 @@ module Sourced
         .update(claimed: 0, claimed_at: nil, claimed_by: nil)
     end
 
-    # Release claims held by workers that haven't heartbeated within ttl_seconds.
+    # Release claims held by workers that haven't heartbeated within ttl_seconds:
+    # those whose heartbeat is older, and those older than ttl_seconds whose
+    # worker has no heartbeat at all (ex. a process that died before its first).
     #
     # @param ttl_seconds [Integer] age threshold
     # @return [Integer] number of claims released
     def release_stale_claims(ttl_seconds: 120)
       cutoff = (Time.now - ttl_seconds).iso8601
-
-      stale_worker_ids = db[@workers_table]
-        .where(Sequel.lit('last_seen <= ?', cutoff))
-        .select_map(:id)
-
-      return 0 if stale_worker_ids.empty?
+      workers = db[@workers_table]
+      live = workers.where(Sequel.lit('last_seen > ?', cutoff)).select(:id)
+      stale = workers.where(Sequel.lit('last_seen <= ?', cutoff)).select(:id)
 
       db[@offsets_table]
         .where(claimed: 1)
-        .where(claimed_by: stale_worker_ids)
+        .exclude(claimed_by: live)
+        .where(Sequel.|({ claimed_by: stale }, Sequel.lit('claimed_at <= ?', cutoff)))
         .update(claimed: 0, claimed_at: nil, claimed_by: nil)
     end
 

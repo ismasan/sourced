@@ -113,6 +113,26 @@ RSpec.describe 'Store worker heartbeat and stale claim release' do
       expect(released).to eq(0)
     end
 
+    it 'releases claims older than the TTL from workers that never heartbeated' do
+      db[:sourced_offsets].where(id: @claim.offset_id).update(claimed_at: (Time.now - 300).iso8601)
+
+      released = store.release_stale_claims(ttl_seconds: 120)
+      expect(released).to eq(1)
+
+      offset = db[:sourced_offsets].where(id: @claim.offset_id).first
+      expect(offset[:claimed]).to eq(0)
+      expect(offset[:claimed_by]).to be_nil
+    end
+
+    it 'leaves claims older than the TTL from recently-heartbeated workers' do
+      db[:sourced_offsets].where(id: @claim.offset_id).update(claimed_at: (Time.now - 300).iso8601)
+      store.worker_heartbeat(['w1'], at: Time.now)
+
+      released = store.release_stale_claims(ttl_seconds: 120)
+      expect(released).to eq(0)
+      expect(db[:sourced_offsets].where(id: @claim.offset_id).get(:claimed_by)).to eq('w1')
+    end
+
     it 'only releases claims from stale workers, not healthy ones' do
       # Append another message for a different partition
       store.append(
@@ -240,6 +260,15 @@ RSpec.describe Sourced::StaleClaimReaper do
       Timeout.timeout(1) { running.wait }
 
       expect(logger).to have_received(:info).with('Sourced::StaleClaimReaper: stopped')
+    end
+
+    it 'heartbeats its workers on its first tick' do
+      reaper = described_class.new(store: store, interval: 60, ttl_seconds: 120, worker_ids_provider: -> { ['w-0'] }, logger: logger)
+
+      reaper.start(Async::Task.current)
+      sleep 0.01
+      expect(db[:sourced_workers].select_map(:id)).to eq(['w-0'])
+      expect(reaper.stop).to be(true)
     end
 
     it "runs the store's housekeeping on its first tick and every tick" do
