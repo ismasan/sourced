@@ -595,26 +595,46 @@ module Sourced
     #   partitions (a {Sourced::Snapshots::Config}), if it does: its type's
     #   codec pair is compiled now, so {#read_snapshot} / {#write_snapshot} only
     #   look it up
+    # @param start_from [Symbol, Time, Hash, #call] where a new group starts
+    #   (see {#resolve_start_position}): +:beginning+, +:now+, a +Time+,
+    #   +{ position: Integer }+, or a callable returning one of them. Resolved
+    #   once, when the group's row is created, into its +start_position+:
+    #   offsets start there and {#reset_consumer_group} rewinds there. Ignored
+    #   for a group that exists.
     # @return [void]
-    # @raise [ArgumentError] for a selector that can't be claimed (see {#claim_next})
+    # @raise [ArgumentError] for a selector that can't be claimed (see {#claim_next}),
+    #   or a +start_from+ that names no position
     # @raise [Plumb::TypeError] for a snapshot type the codec can't encode
-    def register_consumer_group(group_id, selector = nil, label: nil, exclusive: false, snapshot: nil)
+    def register_consumer_group(group_id, selector = nil, label: nil, exclusive: false, snapshot: nil,
+                                start_from: :beginning)
       register_snapshots(group_id, snapshot) if snapshot
       partition_by_sorted = selector && !selector.none? ? claim_keys(selector) : nil
       partition_by_json = partition_by_sorted ? JSON.dump(partition_by_sorted) : nil
       rule = partition_by_sorted && ClaimRule.for(selector.type_names, partition_by_sorted)
       now = Time.now.iso8601
+      registered = false
       db.transaction(mode: :immediate) do
         previous = db[@consumer_groups_table].where(group_id: group_id).select(:id, :claim_digest).first
+        # Read in this write transaction, so no append lands between the
+        # position read and the row that records it.
+        start_position = previous ? 0 : resolve_start_position(start_from)
+        raise Sequel::Rollback if start_position.nil?
+
         db.run(<<~SQL)
-          INSERT INTO #{@consumer_groups_table} (group_id, label, status, partition_by, claim_digest, created_at, updated_at)
-          VALUES (#{db.literal(group_id)}, #{db.literal(label)}, '#{ACTIVE}', #{db.literal(partition_by_json)}, #{db.literal(rule&.digest)}, #{db.literal(now)}, #{db.literal(now)})
+          INSERT INTO #{@consumer_groups_table} (group_id, label, status, partition_by, claim_digest, start_position, discovery_position, created_at, updated_at)
+          VALUES (#{db.literal(group_id)}, #{db.literal(label)}, '#{ACTIVE}', #{db.literal(partition_by_json)}, #{db.literal(rule&.digest)}, #{db.literal(start_position)}, #{db.literal(start_position)}, #{db.literal(now)}, #{db.literal(now)})
           ON CONFLICT(group_id) DO UPDATE SET label = #{db.literal(label)}, partition_by = #{db.literal(partition_by_json)},
             claim_digest = COALESCE(claim_digest, #{db.literal(rule&.digest)}), updated_at = #{db.literal(now)}
         SQL
         # A rule for a group that had none (an upgraded database): mark what's
         # pending under it.
         mark_pending_under(previous[:id], rule) if rule && previous && previous[:claim_digest].nil?
+        registered = true
+      end
+      # Raised out here: Sequel wraps what a transaction block raises.
+      unless registered
+        raise ArgumentError, "invalid start_from #{start_from.inspect}: expected :beginning, :now, a Time, " \
+                             '{ position: Integer }, or a callable returning one'
       end
 
       # id-partitioned groups (reserved "__id" key) must have their message types
@@ -699,7 +719,8 @@ module Sourced
     end
 
     # Rewind every offset of a stopped or failed consumer group to the
-    # beginning, so it processes its partitions again once it's started. Each
+    # group's +start_position+ (see {#register_consumer_group}), so it
+    # processes its partitions again once it's started. Each
     # offset records where its cursor was as +replay_until+: claims up to there
     # are flagged +replaying+ (see {#claim_next}). Bumping each offset's version
     # makes acks for claims taken before the reset no-ops. It stays stopped or failed.
@@ -725,9 +746,9 @@ module Sourced
         db[@snapshots_table].where(offset_id: db[@offsets_table].where(consumer_group_id: cg[:id]).select(:id)).delete
         db[@offsets_table].where(consumer_group_id: cg[:id]).update(
           replay_until: Sequel.function(:max, :replay_until, :last_position),
-          last_position: 0,
-          # Pending again from the start: a claim reads from 0 either way.
-          next_position: Sequel.case({ Sequel[:last_position] > 0 => 0 }, :next_position),
+          last_position: cg[:start_position],
+          # Pending again from the start: a claim reads from the cursor either way.
+          next_position: Sequel.case({ Sequel[:last_position] > cg[:start_position] => cg[:start_position] }, :next_position),
           version: Sequel[:version] + 1,
           claimed: 0,
           claimed_at: nil,
@@ -1301,8 +1322,8 @@ module Sourced
           cg.status,
           cg.retry_at,
           cg.error_context,
-          COALESCE(MIN(CASE WHEN o.last_position > 0 THEN o.last_position END), 0) AS oldest_processed,
-          COALESCE(MAX(o.last_position), 0) AS newest_processed,
+          COALESCE(MIN(CASE WHEN o.last_position > cg.start_position THEN o.last_position END), 0) AS oldest_processed,
+          COALESCE(MAX(CASE WHEN o.last_position > cg.start_position THEN o.last_position END), 0) AS newest_processed,
           COUNT(o.id) AS partition_count
         FROM #{@consumer_groups_table} cg
         LEFT JOIN #{@offsets_table} o ON o.consumer_group_id = cg.id
@@ -1385,6 +1406,36 @@ module Sourced
     def latest_position
       db[@messages_table].max(:position) || 0
     end
+
+    # The position a new consumer group starts after.
+    #
+    # - +:beginning+: 0, the whole log
+    # - +:now+: the log's last position
+    # - +{ position: n }+: +n+
+    # - a +Time+: just before the first message (by position) created at or
+    #   after it, else the log's last position. Approximate where +created_at+
+    #   isn't in position order (messages appended with an earlier +created_at+)
+    # - a callable: called, and its result resolved as above
+    #
+    # @param start_from [Symbol, Time, Hash, #call]
+    # @return [Integer, nil] nil for anything else
+    def resolve_start_position(start_from, called: false)
+      case start_from
+      in :beginning then 0
+      in :now then latest_position
+      in { position: Integer => position } if position >= 0 then position
+      in Time => time
+        # MIN(position), not the earliest created_at: with messages out of
+        # time order, that could start after a message created after +time+.
+        first = db[@messages_table]
+          .where(Sequel.lit("unixepoch(created_at, 'subsec') >= ?", time.to_f))
+          .min(:position)
+        first ? first - 1 : latest_position
+      else
+        resolve_start_position(start_from.call, called: true) if !called && start_from.respond_to?(:call)
+      end
+    end
+    private :resolve_start_position
 
     # Delete all data from all tables and reset autoincrement. For testing only.
     #
@@ -1714,7 +1765,8 @@ module Sourced
       create_offset_with_key_pairs(cg_id, partition_by, partition, kp_ids, rule: @pending_rules[group_id])
     end
 
-    # Create an offset row and its key_pair associations. Idempotent via INSERT OR IGNORE.
+    # Create an offset row and its key_pair associations, its cursor at the
+    # group's +start_position+. Idempotent via INSERT OR IGNORE.
     #
     # @param cg_id [Integer] consumer group internal ID
     # @param partition_by [Array<String>] sorted attribute names
@@ -1729,7 +1781,8 @@ module Sourced
 
       db.run(<<~SQL)
         INSERT OR IGNORE INTO #{@offsets_table} (consumer_group_id, partition_key, last_position, claimed)
-        VALUES (#{db.literal(cg_id)}, #{db.literal(partition_key)}, 0, 0)
+        VALUES (#{db.literal(cg_id)}, #{db.literal(partition_key)},
+                (SELECT start_position FROM #{@consumer_groups_table} WHERE id = #{db.literal(cg_id)}), 0)
       SQL
 
       offset_id = db[@offsets_table].where(consumer_group_id: cg_id, partition_key: partition_key).get(:id)

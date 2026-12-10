@@ -60,6 +60,10 @@ Sequel.migration do
       String :label
       String :status, null: false, default: 'active'
       Integer :discovery_position, null: false, default: 0
+      # Where the group starts: offsets are created at this position, and a
+      # reset rewinds to it. Fixed when the group is first registered (see
+      # Store#register_consumer_group's start_from).
+      Integer :start_position, null: false, default: 0
       String :partition_by
       # Identifies the types and partition keys the group was last registered
       # with: claims and pending recomputes run only under that rule (see
