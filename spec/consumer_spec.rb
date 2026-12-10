@@ -78,6 +78,11 @@ RSpec.describe Sourced::Consumer, '.start_from' do
     expect { reactor.start_from(position: -1) }.to raise_error(ArgumentError, /invalid start_from/)
   end
 
+  it 'raises for a value and a position together' do
+    expect { reactor.start_from(:now, position: 5) }.to raise_error(ArgumentError, /not both/)
+    expect(reactor.start_from).to eq(:beginning)
+  end
+
   it 'is inherited' do
     reactor.start_from :now
 

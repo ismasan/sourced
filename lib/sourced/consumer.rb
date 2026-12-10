@@ -275,6 +275,8 @@ module Sourced
     # @return [Symbol, Time, Hash, #call]
     # @raise [ArgumentError] for a value that names no start (see {Types::StartFrom})
     def start_from(value = nil, **position)
+      raise ArgumentError, "#{self}: start_from takes a value or position:, not both" if value && position.any?
+
       value = position unless position.empty?
       return @start_from || :beginning if value.nil?
 

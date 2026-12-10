@@ -97,6 +97,17 @@ RSpec.describe Sourced::Store do
   let(:db) { Sequel.sqlite }
   let(:store) { Sourced::Store.new(db) }
 
+  # Claims and acks until there's nothing left to claim.
+  # @return [Array<Sourced::ClaimResult>] the claims, in order
+  def claim_and_ack_all(store, group_id, selector)
+    claims = []
+    while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
+      claims << claim
+      store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
+    end
+    claims
+  end
+
   before do
     store.install!
   end
@@ -145,7 +156,8 @@ RSpec.describe Sourced::Store do
         at.('2026-12-01T13:45:00+00:00'), # 13:45Z
         at.('2026-12-01T13:00:00-01:00')  # 14:00Z
       ])
-      by_time = "SELECT position FROM sourced_messages WHERE unixepoch(created_at, 'subsec') >= ? ORDER BY unixepoch(created_at, 'subsec')"
+      instant = Sourced::Store::CREATED_AT_INSTANT
+      by_time = "SELECT position FROM sourced_messages WHERE #{instant} >= ? ORDER BY #{instant}"
       from = Time.iso8601('2026-12-01T13:40:00Z').to_f
 
       plan = db.fetch("EXPLAIN QUERY PLAN #{by_time}", from).map { |row| row[:detail] }
@@ -1212,12 +1224,7 @@ RSpec.describe Sourced::Store do
 
     # Claims and acks until nothing is left, returning the positions processed.
     def drain(store, group_id, selector)
-      positions = []
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        positions.concat(claim.messages.map(&:position))
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
-      positions.sort
+      claim_and_ack_all(store, group_id, selector).flat_map { |claim| claim.messages.map(&:position) }.sort
     end
 
     def start_position(group_id) = db[:sourced_consumer_groups].where(group_id:).get(:start_position)
@@ -1282,6 +1289,14 @@ RSpec.describe Sourced::Store do
       expect(drain(store, 'my_group', selector)).to eq([2, 3])
     end
 
+    it "starts a Time with microseconds at the message created then, though the log keeps milliseconds" do
+      at = Time.utc(2026, 12, 1, 10, 0, Rational(123_456, 1_000_000))
+      store.append([device('dev-1', created_at: at - 1), device('dev-2', created_at: at)])
+      store.register_consumer_group('my_group', selector, start_from: at)
+
+      expect(drain(store, 'my_group', selector)).to eq([2])
+    end
+
     it 'starts a Time after every message at the log end' do
       store.append([device('dev-1', created_at: Time.utc(2026, 12, 1))])
       store.register_consumer_group('my_group', selector, start_from: Time.utc(2026, 12, 2))
@@ -1306,6 +1321,15 @@ RSpec.describe Sourced::Store do
           .to raise_error(ArgumentError, /invalid start_from/)
       end
       expect(db[:sourced_consumer_groups].count).to eq(0)
+    end
+
+    it 'raises for an invalid value for a group that exists, without calling a callable' do
+      store.register_consumer_group('my_group', selector)
+
+      expect { store.register_consumer_group('my_group', selector, start_from: :nwo) }
+        .to raise_error(ArgumentError, /invalid start_from :nwo/)
+      expect { store.register_consumer_group('my_group', selector, start_from: -> { raise 'called' }) }
+        .not_to raise_error
     end
 
     it 'starts offsets that advance_offset creates at the floor' do
@@ -2325,12 +2349,7 @@ RSpec.describe Sourced::Store do
     end
 
     def claim_all
-      claimed = []
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        claimed << claim.partition_value['device_id']
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
-      claimed
+      claim_and_ack_all(store, group_id, selector).map { |claim| claim.partition_value['device_id'] }
     end
 
     it 'discovers partitions left out of a full batch whose messages precede its last position' do
@@ -2515,19 +2534,10 @@ RSpec.describe Sourced::Store do
       %w[joe jake].each do |user_id|
         store.append(StoreTestMessages::UserJoinedCourse.new(payload: { course_name: 'Algebra', user_id: }))
       end
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
+      claim_and_ack_all(store, group_id, selector)
     end
 
-    def drain
-      claims = []
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        claims << claim
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
-      claims
-    end
+    def drain = claim_and_ack_all(store, group_id, selector)
 
     it 'claims every partition the message is in, on its own' do
       store.append(StoreTestMessages::CourseClosed.new(payload: { course_name: 'Algebra' }))

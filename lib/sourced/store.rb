@@ -135,6 +135,9 @@ module Sourced
     EMPTY_CLAIMS_LIMIT = 100
     # Log positions each #maintain checks for unmarked pending work, per group.
     SWEEP_POSITIONS = 5_000
+    # When a message was created, as an instant: the expression the
+    # created_at index is on, which queries must use as written to use it.
+    CREATED_AT_INSTANT = "unixepoch(created_at, 'subsec')"
 
     # How a group's pending messages are found: the types it claims and its
     # partition keys, both sorted. +digest+ identifies the rule on the group's
@@ -596,9 +599,8 @@ module Sourced
     #   codec pair is compiled now, so {#read_snapshot} / {#write_snapshot} only
     #   look it up
     # @param start_from [Symbol, Time, Hash, #call] where a new group starts
-    #   (see {#resolve_start_position}): +:beginning+, +:now+, a +Time+,
-    #   +{ position: Integer }+, or a callable returning one of them. Resolved
-    #   once, when the group's row is created, into its +start_position+:
+    #   (see {#start_position_of}): a {Types::StartFrom}. Resolved once,
+    #   when the group's row is created, into its +start_position+:
     #   offsets start there and {#reset_consumer_group} rewinds there. Ignored
     #   for a group that exists.
     # @return [void]
@@ -612,15 +614,13 @@ module Sourced
       partition_by_json = partition_by_sorted ? JSON.dump(partition_by_sorted) : nil
       rule = partition_by_sorted && ClaimRule.for(selector.type_names, partition_by_sorted)
       claim_types = rule && JSON.dump(rule.types)
+      start_point = new_group_start_point(group_id, start_from)
       now = Time.now.iso8601
-      registered = false
       db.transaction(mode: :immediate) do
         previous = db[@consumer_groups_table].where(group_id: group_id).select(:id, :claim_digest).first
         # Read in this write transaction, so no append lands between the
-        # position read and the row that records it.
-        start_position = previous ? 0 : resolve_start_position(start_from)
-        raise Sequel::Rollback if start_position.nil?
-
+        # position read and the row that records it. An existing row keeps its own.
+        start_position = previous ? 0 : start_position_of(start_point || :beginning)
         db.run(<<~SQL)
           INSERT INTO #{@consumer_groups_table} (group_id, label, status, partition_by, claim_digest, claim_types, start_position, discovery_position, created_at, updated_at)
           VALUES (#{db.literal(group_id)}, #{db.literal(label)}, '#{ACTIVE}', #{db.literal(partition_by_json)}, #{db.literal(rule&.digest)}, #{db.literal(claim_types)}, #{db.literal(start_position)}, #{db.literal(start_position)}, #{db.literal(now)}, #{db.literal(now)})
@@ -631,12 +631,6 @@ module Sourced
         # A rule for a group that had none (an upgraded database): mark what's
         # pending under it.
         mark_pending_under(previous[:id], rule) if rule && previous && previous[:claim_digest].nil?
-        registered = true
-      end
-      # Raised out here: Sequel wraps what a transaction block raises.
-      unless registered
-        raise ArgumentError, "invalid start_from #{start_from.inspect}: expected :beginning, :now, a Time, " \
-                             '{ position: Integer }, or a callable returning one'
       end
 
       # id-partitioned groups (reserved "__id" key) must have their message types
@@ -1418,6 +1412,31 @@ module Sourced
       db[@messages_table].max(:position) || 0
     end
 
+    # The {Types::StartPoint} a group that doesn't exist yet starts from:
+    # +start_from+, or what it returns when it's a callable, called now
+    # (outside the registration's write transaction, and only for a new
+    # group). nil for a group that exists: it keeps its start position.
+    # +start_from+ is checked either way.
+    #
+    # @param start_from [Symbol, Time, Hash, #call] a {Types::StartFrom}
+    # @return [Symbol, Time, Hash, nil]
+    # @raise [ArgumentError] for a value that isn't a {Types::StartFrom}, or
+    #   a callable's result that isn't a {Types::StartPoint}
+    def new_group_start_point(group_id, start_from)
+      start_from = checked_start(Types::StartFrom, start_from, start_from)
+      return if db[@consumer_groups_table].where(group_id:).get(1)
+      return start_from unless start_from.respond_to?(:call)
+
+      checked_start(Types::StartPoint, start_from.call, start_from)
+    end
+
+    def checked_start(type, value, declared)
+      result = type.resolve(value)
+      raise ArgumentError, "invalid start_from #{declared.inspect}: #{result.errors}" unless result.valid?
+
+      result.value
+    end
+
     # The position a new consumer group starts after.
     #
     # - +:beginning+: 0, the whole log
@@ -1426,27 +1445,27 @@ module Sourced
     # - a +Time+: just before the first message (by position) created at or
     #   after it, else the log's last position. Approximate where +created_at+
     #   isn't in position order (messages appended with an earlier +created_at+)
-    # - a callable: called, and its result resolved as above
     #
-    # @param start_from [Symbol, Time, Hash, #call]
-    # @return [Integer, nil] nil for anything else
-    def resolve_start_position(start_from, called: false)
-      case start_from
+    # @param point [Symbol, Time, Hash] a {Types::StartPoint}
+    # @return [Integer]
+    def start_position_of(point)
+      case point
       in :beginning then 0
       in :now then latest_position
-      in { position: Integer => position } if position >= 0 then position
+      in { position: } then position
       in Time => time
         # MIN(position), not the earliest created_at: with messages out of
         # time order, that could start after a message created after +time+.
+        # +0 keeps SQLite from walking the log by position for MIN: it reads
+        # the created_at index's range instead. The instant has millisecond
+        # precision, so the Time is floored to its millisecond.
         first = db[@messages_table]
-          .where(Sequel.lit("unixepoch(created_at, 'subsec') >= ?", time.to_f))
-          .min(:position)
+          .where(Sequel.lit("#{CREATED_AT_INSTANT} >= ?", (time.to_r * 1000).floor / 1000.0))
+          .get(Sequel.lit('MIN(position + 0)'))
         first ? first - 1 : latest_position
-      else
-        resolve_start_position(start_from.call, called: true) if !called && start_from.respond_to?(:call)
       end
     end
-    private :resolve_start_position
+    private :new_group_start_point, :checked_start, :start_position_of
 
     # Delete all data from all tables and reset autoincrement. For testing only.
     #
