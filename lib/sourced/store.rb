@@ -611,6 +611,7 @@ module Sourced
       partition_by_sorted = selector && !selector.none? ? claim_keys(selector) : nil
       partition_by_json = partition_by_sorted ? JSON.dump(partition_by_sorted) : nil
       rule = partition_by_sorted && ClaimRule.for(selector.type_names, partition_by_sorted)
+      claim_types = rule && JSON.dump(rule.types)
       now = Time.now.iso8601
       registered = false
       db.transaction(mode: :immediate) do
@@ -621,9 +622,10 @@ module Sourced
         raise Sequel::Rollback if start_position.nil?
 
         db.run(<<~SQL)
-          INSERT INTO #{@consumer_groups_table} (group_id, label, status, partition_by, claim_digest, start_position, discovery_position, created_at, updated_at)
-          VALUES (#{db.literal(group_id)}, #{db.literal(label)}, '#{ACTIVE}', #{db.literal(partition_by_json)}, #{db.literal(rule&.digest)}, #{db.literal(start_position)}, #{db.literal(start_position)}, #{db.literal(now)}, #{db.literal(now)})
+          INSERT INTO #{@consumer_groups_table} (group_id, label, status, partition_by, claim_digest, claim_types, start_position, discovery_position, created_at, updated_at)
+          VALUES (#{db.literal(group_id)}, #{db.literal(label)}, '#{ACTIVE}', #{db.literal(partition_by_json)}, #{db.literal(rule&.digest)}, #{db.literal(claim_types)}, #{db.literal(start_position)}, #{db.literal(start_position)}, #{db.literal(now)}, #{db.literal(now)})
           ON CONFLICT(group_id) DO UPDATE SET label = #{db.literal(label)}, partition_by = #{db.literal(partition_by_json)},
+            claim_types = CASE WHEN claim_digest IS NULL THEN #{db.literal(claim_types)} ELSE claim_types END,
             claim_digest = COALESCE(claim_digest, #{db.literal(rule&.digest)}), updated_at = #{db.literal(now)}
         SQL
         # A rule for a group that had none (an upgraded database): mark what's
@@ -1177,18 +1179,27 @@ module Sourced
     # every tick after, where workers run. While two deploys' workers run,
     # the group passes between them.
     #
+    # Warns about each type the new rule claims that the row's didn't and
+    # that has messages after the group's +start_position+: those after
+    # each partition's cursor are processed now, which is neither the whole
+    # history nor only what comes next (ex. a reaction added to an existing
+    # reactor, for events it emitted before).
+    #
     # @return [Array<String>] the group ids taken
     def reclaim_consumer_groups
       @registered_groups.filter_map do |group_id, group|
         rule = group[:rule] or next
 
         db.transaction(mode: :immediate) do
-          row = db[@consumer_groups_table].where(group_id:).select(:id, :claim_digest).first
+          row = db[@consumer_groups_table].where(group_id:)
+            .select(:id, :claim_digest, :claim_types, :start_position).first
           next if row.nil? || row[:claim_digest] == rule.digest
 
           db[@consumer_groups_table].where(id: row[:id]).update(
-            claim_digest: rule.digest, partition_by: JSON.dump(rule.partition_by), updated_at: Time.now.iso8601
+            claim_digest: rule.digest, claim_types: JSON.dump(rule.types), partition_by: JSON.dump(rule.partition_by),
+            updated_at: Time.now.iso8601
           )
+          warn_claimed_types_in_log(group_id, row, rule)
           mark_pending_under(row[:id], rule)
           group_id
         end
@@ -1877,6 +1888,23 @@ module Sourced
         CASE WHEN (SELECT claim_digest FROM #{@consumer_groups_table} cg WHERE cg.id = #{@offsets_table}.consumer_group_id) = #{db.literal(rule.digest)}
         THEN #{db.literal(pending_position_sql(rule, after))} ELSE #{after} END
       SQL
+    end
+
+    # Log each type +rule+ claims that +row+'s previous rule didn't, with
+    # messages after the group's +start_position+ (see
+    # {#reclaim_consumer_groups}). Nothing for a row with no previous types.
+    def warn_claimed_types_in_log(group_id, row, rule)
+      return unless row[:claim_types]
+
+      (rule.types - JSON.parse(row[:claim_types])).each do |type|
+        next unless db[@messages_table].where(message_type: type)
+          .where { position > row[:start_position] }.get(1)
+
+        logger.warn "Sourced: consumer group #{group_id} now claims #{type}, which has messages in the log " \
+                    "already: those after each partition's cursor will be processed. For a new reaction " \
+                    'with side effects, use a new reactor with start_from :now; for a projector, reset ' \
+                    'the group to apply the handler to all history.'
+      end
     end
 
     # Mark a group's unmarked offsets with what's pending under +rule+, a

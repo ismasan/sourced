@@ -69,6 +69,9 @@ Sequel.migration do
       # with: claims and pending recomputes run only under that rule (see
       # Store#register_consumer_group).
       String :claim_digest
+      # The claimed types of that rule, sorted, as JSON: what a new rule adds
+      # is logged (see Store#reclaim_consumer_groups).
+      String :claim_types
       String :error_context
       String :retry_at
       String :created_at, null: false

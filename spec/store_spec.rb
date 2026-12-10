@@ -1371,6 +1371,61 @@ RSpec.describe Sourced::Store do
     end
   end
 
+  describe '#reclaim_consumer_groups warning about newly claimed types' do
+    let(:logger) { instance_double('Logger', info: nil, warn: nil, debug: nil) }
+    let(:narrow) { Sourced::Selector[StoreTestMessages::DeviceRegistered].by(:device_id) }
+    let(:wide) { Sourced::Selector[StoreTestMessages::DeviceRegistered, StoreTestMessages::DeviceBound].by(:device_id) }
+    let(:next_deploy) { described_class.new(db, logger:) }
+
+    def bound(device_id = 'dev-1') = StoreTestMessages::DeviceBound.new(payload: { device_id:, asset_id: 'a-1' })
+
+    it 'warns once for a type the new rule claims with messages in the log' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([bound])
+
+      next_deploy.register_consumer_group('my_group', wide)
+      expect(db[:sourced_consumer_groups].get(:claim_types)).to eq(JSON.dump(['store_test.device.registered']))
+      next_deploy.reclaim_consumer_groups
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).to have_received(:warn)
+        .with(/consumer group my_group now claims store_test.device.bound, which has messages in the log/).once
+      expect(db[:sourced_consumer_groups].get(:claim_types))
+        .to eq(JSON.dump(['store_test.device.bound', 'store_test.device.registered']))
+    end
+
+    it 'says nothing for a new type with no messages' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([StoreTestMessages::DeviceRegistered.new(payload: { device_id: 'dev-1', name: 'A' })])
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+
+    it "says nothing for messages before the group's start_position" do
+      store.append([bound])
+      store.register_consumer_group('my_group', narrow, start_from: :now)
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+
+    it 'says nothing for a group whose row has no previous types' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([bound])
+      db[:sourced_consumer_groups].update(claim_types: nil)
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+  end
+
   describe '#consumer_group_active?' do
     it 'returns true for active group' do
       store.register_consumer_group('my_group')
