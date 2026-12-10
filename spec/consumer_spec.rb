@@ -53,6 +53,38 @@ RSpec.describe Sourced::Consumer do
   end
 end
 
+RSpec.describe Sourced::Consumer, '.start_from' do
+  let(:reactor) { Class.new { extend Sourced::Consumer } }
+
+  it 'is :beginning by default' do
+    expect(reactor.start_from).to eq(:beginning)
+  end
+
+  it 'takes :now, a Time, a position or a callable' do
+    time = Time.utc(2027, 1, 1)
+    callable = -> { time }
+
+    expect(reactor.start_from(:now)).to eq(:now)
+    expect(reactor.start_from(time)).to eq(time)
+    expect(reactor.start_from(position: 120)).to eq({ position: 120 })
+    expect(reactor.start_from).to eq({ position: 120 })
+    expect(reactor.start_from(callable)).to be(callable)
+  end
+
+  it 'raises for anything else' do
+    [:later, 'now', 3].each do |value|
+      expect { reactor.start_from(value) }.to raise_error(ArgumentError, /invalid start_from/)
+    end
+    expect { reactor.start_from(position: -1) }.to raise_error(ArgumentError, /invalid start_from/)
+  end
+
+  it 'is inherited' do
+    reactor.start_from :now
+
+    expect(Class.new(reactor).start_from).to eq(:now)
+  end
+end
+
 RSpec.describe Sourced::Types::GroupId do
   it 'normalizes module names and loosely written ids' do
     expect(described_class.parse('CrossPost::Connections::LinkedIn')).to eq('cross_post.connections.linked_in')

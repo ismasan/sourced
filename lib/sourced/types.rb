@@ -61,6 +61,12 @@ module Sourced
     # Values a JSON document can't carry, such as a Date or a Symbol, are
     # rejected at append time. For values with a known type, declare the type
     # and the store's codec encodes and decodes it.
+    # Where a new consumer group starts (see Sourced::Consumer#start_from):
+    # the beginning of the log, now (its end), the first message created at
+    # or after a Time, after a log position, or a callable returning one of
+    # them, called once, when the group is created.
+    StartFrom = Symbol.options(%i[beginning now]) | Any[::Time] | Hash[position: Integer[0..]] | Interface[:call]
+
     JSONData = String | Integer | Float | True | False | Nil |
                Array[Any.defer { JSONData }] |
                Hash[Symbol | String, Any.defer { JSONData }]

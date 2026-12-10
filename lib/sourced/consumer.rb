@@ -142,6 +142,7 @@ module Sourced
     def inherited(subclass)
       super
       subclass.partition_by(**@partition_schema.to_h.transform_keys(&:to_sym)) if @partition_schema
+      subclass.start_from(@start_from) if @start_from
     end
 
     # @return [Plumb::HashClass] the partition keys and their types
@@ -253,6 +254,34 @@ module Sourced
     # @return [Boolean] whether this reactor exclusively owns its message types
     def exclusive?
       @exclusive ||= false
+    end
+
+    # Declare where the reactor's consumer group starts when it's first
+    # registered, or read it (+:beginning+ by default):
+    #
+    #   start_from :now                    # the log's end: only messages appended later
+    #   start_from Time.utc(2027, 1, 1)    # the first message created at or after it
+    #   start_from position: 120_394       # after a log position
+    #   start_from -> { Time.now - 3600 }  # called once, when the group is created
+    #
+    # It applies once: the store fixes the group's start position when it
+    # creates the group, and ignores the setting after that (see
+    # Store#register_consumer_group). Only claims start there: a reactor's
+    # history reads are unbounded, so a Decider starting +:now+ still decides
+    # with its partition's full history.
+    #
+    # @param value [Symbol, Time, Hash, #call, nil] nil to read it
+    # @param position [Integer] a log position, for +start_from position: n+
+    # @return [Symbol, Time, Hash, #call]
+    # @raise [ArgumentError] for a value that names no start (see {Types::StartFrom})
+    def start_from(value = nil, **position)
+      value = position unless position.empty?
+      return @start_from || :beginning if value.nil?
+
+      result = Types::StartFrom.resolve(value)
+      raise ArgumentError, "#{self}: invalid start_from #{value.inspect}: #{result.errors}" unless result.valid?
+
+      @start_from = result.value
     end
 
     # The history the Router reads for a claimed partition, bound to it.
