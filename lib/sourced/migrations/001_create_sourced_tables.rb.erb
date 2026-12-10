@@ -23,6 +23,10 @@ Sequel.migration do
 
       index :message_type, name: 'idx_<%= prefix %>_ccc_message_type'
       index :correlation_id, name: 'idx_<%= prefix %>_ccc_correlation_id'
+      # When messages were recorded to happen, as an instant: created_at is
+      # stored with its writer's UTC offset, so the strings don't sort across
+      # offsets. Queries must use this exact expression to use the index.
+      index Sequel.lit("unixepoch(created_at, 'subsec')"), name: 'idx_<%= prefix %>_ccc_created_at'
     end
 
     create_table?(:<%= key_pairs_table %>) do
@@ -56,11 +60,18 @@ Sequel.migration do
       String :label
       String :status, null: false, default: 'active'
       Integer :discovery_position, null: false, default: 0
+      # Where the group starts: offsets are created at this position, and a
+      # reset rewinds to it. Fixed when the group is first registered (see
+      # Store#register_consumer_group's start_from).
+      Integer :start_position, null: false, default: 0
       String :partition_by
       # Identifies the types and partition keys the group was last registered
       # with: claims and pending recomputes run only under that rule (see
       # Store#register_consumer_group).
       String :claim_digest
+      # The claimed types of that rule, sorted, as JSON: what a new rule adds
+      # is logged (see Store#reclaim_consumer_groups).
+      String :claim_types
       String :error_context
       String :retry_at
       String :created_at, null: false

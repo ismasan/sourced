@@ -401,6 +401,46 @@ RSpec.describe Sourced::Router do
     end
   end
 
+  describe 'start_from' do
+    let(:late_decider) do
+      Class.new(RouterTestDecider) do
+        consumer_group 'router_test_late_decider'
+        start_from :now
+      end
+    end
+
+    def device(id) = RouterTestMessages::DeviceRegistered.new(payload: { device_id: id, name: id })
+    def bind(id) = RouterTestMessages::BindDevice.new(payload: { device_id: id, asset_id: "a-#{id}" })
+
+    def bound_devices
+      store.read(Sourced::Selector[RouterTestMessages::DeviceBound]).messages.map { _1.payload.device_id }
+    end
+
+    it 'decides only commands appended after the group is created, with full history' do
+      store.append([device('dev-1'), bind('dev-1'), device('dev-2')])
+      routed = Sourced::Router.new(store:, reactors: [late_decider]).setup!
+      store.append([bind('dev-2')])
+
+      3.times { routed.handle_next_for(late_decider) }
+
+      # dev-1's command came before the group; dev-2's is decided with the
+      # registration it found in history, which was before the group too.
+      expect(bound_devices).to eq(['dev-2'])
+    end
+
+    it 'passes duck-typed reactors without it to the store as :beginning' do
+      reactor = Class.new do
+        def self.name = 'RouterTestDuckTyped'
+        def self.claim_selector = Sourced::Selector[RouterTestMessages::NotifyBound].by(:device_id)
+        def self.handle_claim(claim) = claim.messages.map { [Sourced::Actions::OK, _1] }
+      end
+      expect(store).to receive(:register_consumer_group)
+        .with('router_test_duck_typed', anything, hash_including(start_from: :beginning))
+
+      Sourced::Router.new(store:, reactors: [reactor]).setup!
+    end
+  end
+
   describe '#setup!' do
     it 'freezes the error strategy' do
       routed = Sourced::Router.new(store:).setup!

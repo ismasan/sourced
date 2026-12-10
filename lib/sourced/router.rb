@@ -13,7 +13,8 @@ module Sourced
     # @!attribute needs_history [Boolean] whether the reactor's +handle_claim+ takes +history:+
     # @!attribute exclusive [Boolean] whether it solely owns its message types
     # @!attribute snapshot [Snapshots::Config, nil] how it snapshots its partitions, if it does
-    Group = Data.define(:claim_selector, :history_selector, :needs_history, :exclusive, :snapshot)
+    # @!attribute start_from [Symbol, Time, Hash, #call] where a new group starts
+    Group = Data.define(:claim_selector, :history_selector, :needs_history, :exclusive, :snapshot, :start_from)
 
     # Raised for a reactor class, or group_id, that isn't registered with this router
     class UnregisteredReactorError < Sourced::Error
@@ -234,7 +235,8 @@ module Sourced
           history_selector: reactor.history_selector,
           needs_history: Injector.resolve_args(reactor, :handle_claim).include?(:history),
           exclusive: reactor.exclusive?,
-          snapshot: reactor.snapshot_config
+          snapshot: reactor.snapshot_config,
+          start_from: reactor.start_from
         )
       end
       @reactors = @registry.reactors
@@ -245,7 +247,8 @@ module Sourced
       group = @groups.fetch(reactor_class)
       store.register_consumer_group(
         reactor_class.group_id, group.claim_selector,
-        label: reactor_class.group_label, exclusive: group.exclusive, snapshot: group.snapshot
+        label: reactor_class.group_label, exclusive: group.exclusive, snapshot: group.snapshot,
+        start_from: group.start_from
       )
     end
 

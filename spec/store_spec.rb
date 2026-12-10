@@ -97,6 +97,17 @@ RSpec.describe Sourced::Store do
   let(:db) { Sequel.sqlite }
   let(:store) { Sourced::Store.new(db) }
 
+  # Claims and acks until there's nothing left to claim.
+  # @return [Array<Sourced::ClaimResult>] the claims, in order
+  def claim_and_ack_all(store, group_id, selector)
+    claims = []
+    while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
+      claims << claim
+      store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
+    end
+    claims
+  end
+
   before do
     store.install!
   end
@@ -136,6 +147,22 @@ RSpec.describe Sourced::Store do
 
     it 'is idempotent' do
       expect { store.install! }.not_to raise_error
+    end
+
+    it 'indexes messages by the instant they were created at, across UTC offsets' do
+      at = ->(iso) { StoreTestMessages::DeviceRegistered.new(payload: { device_id: 'dev-1', name: 'A' }, created_at: Time.iso8601(iso)) }
+      store.append([
+        at.('2026-12-01T14:30:00+01:00'), # 13:30Z
+        at.('2026-12-01T13:45:00+00:00'), # 13:45Z
+        at.('2026-12-01T13:00:00-01:00')  # 14:00Z
+      ])
+      instant = Sourced::Store::CREATED_AT_INSTANT
+      by_time = "SELECT position FROM sourced_messages WHERE #{instant} >= ? ORDER BY #{instant}"
+      from = Time.iso8601('2026-12-01T13:40:00Z').to_f
+
+      plan = db.fetch("EXPLAIN QUERY PLAN #{by_time}", from).map { |row| row[:detail] }
+      expect(plan.join("\n")).to include('USING COVERING INDEX idx_sourced_ccc_created_at')
+      expect(db.fetch(by_time, from).map { |row| row[:position] }).to eq([2, 3])
     end
 
     it 'is a no-op for a store built with install_tables: false' do
@@ -1185,6 +1212,244 @@ RSpec.describe Sourced::Store do
 
   end
 
+  describe '#register_consumer_group with start_from' do
+    let(:selector) { Sourced::Selector[StoreTestMessages::DeviceRegistered].by(:device_id) }
+    # Appends through a store that registers no group, so offsets come from
+    # claim_next's discovery rather than append's eager creation.
+    let(:other) { described_class.new(db) }
+
+    def device(id, name = 'A', **attrs)
+      StoreTestMessages::DeviceRegistered.new(payload: { device_id: id, name: }, **attrs)
+    end
+
+    # Claims and acks until nothing is left, returning the positions processed.
+    def drain(store, group_id, selector)
+      claim_and_ack_all(store, group_id, selector).flat_map { |claim| claim.messages.map(&:position) }.sort
+    end
+
+    def start_position(group_id) = db[:sourced_consumer_groups].where(group_id:).get(:start_position)
+
+    it 'starts at the beginning by default' do
+      store.append([device('dev-1'), device('dev-2')])
+      store.register_consumer_group('my_group', selector)
+
+      expect(start_position('my_group')).to eq(0)
+      expect(drain(store, 'my_group', selector)).to eq([1, 2])
+    end
+
+    it ':now skips what is in the log, in partitions with later messages and new ones' do
+      store.append([device('dev-1'), device('dev-2')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.append([device('dev-3'), device('dev-1', 'B')])
+
+      expect(start_position('my_group')).to eq(2)
+      expect(drain(store, 'my_group', selector)).to eq([3, 4])
+    end
+
+    it 'starts offsets that discovery creates at the floor' do
+      other.append([device('dev-1'), device('dev-2')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      other.append([device('dev-1', 'B')])
+
+      expect(drain(store, 'my_group', selector)).to eq([3])
+      expect(db[:sourced_offsets].select_map(:partition_key)).to eq(['device_id:dev-1'])
+    end
+
+    it 'is fixed when the group is created: later registrations, from any store, leave it' do
+      store.append([device('dev-1')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.append([device('dev-2')])
+
+      later = described_class.new(db)
+      later.register_consumer_group('my_group', selector, start_from: :beginning)
+      later.register_consumer_group('my_group', selector, start_from: :now)
+      later.append([device('dev-1', 'B')])
+
+      expect(start_position('my_group')).to eq(1)
+      expect(drain(later, 'my_group', selector)).to eq([2, 3])
+    end
+
+    it 'starts after an explicit position' do
+      store.append([device('dev-1'), device('dev-1', 'B'), device('dev-2')])
+      store.register_consumer_group('my_group', selector, start_from: { position: 1 })
+
+      expect(drain(store, 'my_group', selector)).to eq([2, 3])
+    end
+
+    it 'starts a Time just before the first message, by position, created at or after it' do
+      at = Time.utc(2026, 12, 1, 10)
+      store.append([
+        device('dev-1', created_at: at),
+        device('dev-2', created_at: at + 60),
+        device('dev-3', created_at: at + 30) # appended with an earlier created_at
+      ])
+      store.register_consumer_group('my_group', selector, start_from: at + 30)
+
+      expect(start_position('my_group')).to eq(1)
+      expect(drain(store, 'my_group', selector)).to eq([2, 3])
+    end
+
+    it "starts a Time with microseconds at the message created then, though the log keeps milliseconds" do
+      at = Time.utc(2026, 12, 1, 10, 0, Rational(123_456, 1_000_000))
+      store.append([device('dev-1', created_at: at - 1), device('dev-2', created_at: at)])
+      store.register_consumer_group('my_group', selector, start_from: at)
+
+      expect(drain(store, 'my_group', selector)).to eq([2])
+    end
+
+    it 'starts a Time after every message at the log end' do
+      store.append([device('dev-1', created_at: Time.utc(2026, 12, 1))])
+      store.register_consumer_group('my_group', selector, start_from: Time.utc(2026, 12, 2))
+
+      expect(start_position('my_group')).to eq(1)
+    end
+
+    it 'calls a callable once, when the group is created' do
+      calls = 0
+      start_from = -> { calls += 1; :now }
+      store.append([device('dev-1')])
+      store.register_consumer_group('my_group', selector, start_from:)
+      store.register_consumer_group('my_group', selector, start_from:)
+
+      expect(start_position('my_group')).to eq(1)
+      expect(calls).to eq(1)
+    end
+
+    it 'raises for a value that names no position, creating no group' do
+      [:later, { position: -1 }, 'now', -> { -> { :now } }].each do |start_from|
+        expect { store.register_consumer_group('my_group', selector, start_from:) }
+          .to raise_error(ArgumentError, /invalid start_from/)
+      end
+      expect(db[:sourced_consumer_groups].count).to eq(0)
+    end
+
+    it 'raises for an invalid value for a group that exists, without calling a callable' do
+      store.register_consumer_group('my_group', selector)
+
+      expect { store.register_consumer_group('my_group', selector, start_from: :nwo) }
+        .to raise_error(ArgumentError, /invalid start_from :nwo/)
+      expect { store.register_consumer_group('my_group', selector, start_from: -> { raise 'called' }) }
+        .not_to raise_error
+    end
+
+    it 'starts offsets that advance_offset creates at the floor' do
+      store.append([device('dev-1'), device('dev-1', 'B')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.advance_offset('my_group', partition: { 'device_id' => 'dev-1' }, position: 1)
+
+      expect(db[:sourced_offsets].get(:last_position)).to eq(2)
+    end
+
+    it 'applies to id-partitioned queues' do
+      queue = Sourced::Selector[StoreTestMessages::DeviceRegistered].by_message_id
+      store.register_consumer_group('jobs', queue, exclusive: true)
+      store.append([device('dev-1')])
+      store.register_consumer_group('late_jobs', Sourced::Selector[StoreTestMessages::DeviceRegistered].by_message_id,
+                                    exclusive: true, start_from: :now)
+      store.append([device('dev-2')])
+
+      expect(drain(store, 'late_jobs', queue)).to eq([2])
+    end
+
+    it 'never processes messages before the floor of a type the group starts claiming' do
+      store.append([
+        device('dev-1'),
+        StoreTestMessages::DeviceBound.new(payload: { device_id: 'dev-1', asset_id: 'a-1' })
+      ])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.append([device('dev-1', 'B')])
+      expect(drain(store, 'my_group', selector)).to eq([3])
+
+      wider = Sourced::Selector[StoreTestMessages::DeviceRegistered, StoreTestMessages::DeviceBound].by(:device_id)
+      next_deploy = described_class.new(db)
+      next_deploy.register_consumer_group('my_group', wider)
+      next_deploy.reclaim_consumer_groups
+      next_deploy.append([StoreTestMessages::DeviceBound.new(payload: { device_id: 'dev-1', asset_id: 'a-2' })])
+
+      expect(drain(next_deploy, 'my_group', wider)).to eq([4])
+    end
+
+    it 'is where a reset rewinds to' do
+      store.append([device('dev-1')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.append([device('dev-1', 'B'), device('dev-2')])
+      expect(drain(store, 'my_group', selector)).to eq([2, 3])
+
+      store.stop_consumer_group('my_group')
+      store.reset_consumer_group('my_group')
+      store.start_consumer_group('my_group')
+
+      expect(db[:sourced_offsets].select_map(:last_position)).to eq([1, 1])
+      claims = 2.times.map { store.claim_next('my_group', selector, worker_id: 'w-1') }
+      expect(claims.map(&:replaying)).to eq([true, true])
+      expect(claims.flat_map(&:messages).map(&:position).sort).to eq([2, 3])
+    end
+
+    it 'counts offsets at the floor as unprocessed in stats' do
+      store.append([device('dev-1')])
+      store.register_consumer_group('my_group', selector, start_from: :now)
+      store.append([device('dev-1', 'B')])
+
+      group = store.stats.groups.find { |g| g[:group_id] == 'my_group' }
+      expect(group.values_at(:oldest_processed, :newest_processed, :partition_count)).to eq([0, 0, 1])
+    end
+  end
+
+  describe '#reclaim_consumer_groups warning about newly claimed types' do
+    let(:logger) { instance_double('Logger', info: nil, warn: nil, debug: nil) }
+    let(:narrow) { Sourced::Selector[StoreTestMessages::DeviceRegistered].by(:device_id) }
+    let(:wide) { Sourced::Selector[StoreTestMessages::DeviceRegistered, StoreTestMessages::DeviceBound].by(:device_id) }
+    let(:next_deploy) { described_class.new(db, logger:) }
+
+    def bound(device_id = 'dev-1') = StoreTestMessages::DeviceBound.new(payload: { device_id:, asset_id: 'a-1' })
+
+    it 'warns once for a type the new rule claims with messages in the log' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([bound])
+
+      next_deploy.register_consumer_group('my_group', wide)
+      expect(db[:sourced_consumer_groups].get(:claim_types)).to eq(JSON.dump(['store_test.device.registered']))
+      next_deploy.reclaim_consumer_groups
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).to have_received(:warn)
+        .with(/consumer group my_group now claims store_test.device.bound, which has messages in the log/).once
+      expect(db[:sourced_consumer_groups].get(:claim_types))
+        .to eq(JSON.dump(['store_test.device.bound', 'store_test.device.registered']))
+    end
+
+    it 'says nothing for a new type with no messages' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([StoreTestMessages::DeviceRegistered.new(payload: { device_id: 'dev-1', name: 'A' })])
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+
+    it "says nothing for messages before the group's start_position" do
+      store.append([bound])
+      store.register_consumer_group('my_group', narrow, start_from: :now)
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+
+    it 'says nothing for a group whose row has no previous types' do
+      store.register_consumer_group('my_group', narrow)
+      store.append([bound])
+      db[:sourced_consumer_groups].update(claim_types: nil)
+
+      next_deploy.register_consumer_group('my_group', wide)
+      next_deploy.reclaim_consumer_groups
+
+      expect(logger).not_to have_received(:warn)
+    end
+  end
+
   describe '#consumer_group_active?' do
     it 'returns true for active group' do
       store.register_consumer_group('my_group')
@@ -2084,12 +2349,7 @@ RSpec.describe Sourced::Store do
     end
 
     def claim_all
-      claimed = []
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        claimed << claim.partition_value['device_id']
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
-      claimed
+      claim_and_ack_all(store, group_id, selector).map { |claim| claim.partition_value['device_id'] }
     end
 
     it 'discovers partitions left out of a full batch whose messages precede its last position' do
@@ -2274,19 +2534,10 @@ RSpec.describe Sourced::Store do
       %w[joe jake].each do |user_id|
         store.append(StoreTestMessages::UserJoinedCourse.new(payload: { course_name: 'Algebra', user_id: }))
       end
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
+      claim_and_ack_all(store, group_id, selector)
     end
 
-    def drain
-      claims = []
-      while (claim = store.claim_next(group_id, selector, worker_id: 'w-1'))
-        claims << claim
-        store.ack(group_id, offset_id: claim.offset_id, version: claim.offset_version, position: claim.messages.last.position)
-      end
-      claims
-    end
+    def drain = claim_and_ack_all(store, group_id, selector)
 
     it 'claims every partition the message is in, on its own' do
       store.append(StoreTestMessages::CourseClosed.new(payload: { course_name: 'Algebra' }))

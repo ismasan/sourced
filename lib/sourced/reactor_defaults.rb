@@ -58,6 +58,9 @@ module Sourced
       # Not the exclusive owner of its message types (routing concern only).
       def exclusive? = false
 
+      # A new consumer group processes the whole log (see Sourced::Consumer#start_from).
+      def start_from = :beginning
+
       def on_stop(_message = nil) = nil
       def on_start = nil
       def on_reset = nil

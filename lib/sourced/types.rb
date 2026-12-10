@@ -52,6 +52,15 @@ module Sourced
     #   GroupId.parse('cross post')                       # raises Plumb::ParseError
     GroupId = (String.present >> ModuleToMessageType)[GroupIdFormat]
 
+    # Where a new consumer group starts: the beginning of the log, now (its
+    # end), the first message created at or after a Time, or after a log
+    # position.
+    StartPoint = Symbol.options(%i[beginning now]) | Any[::Time] | Hash[position: Integer[0..]]
+
+    # A {StartPoint}, or a callable returning one, called once, when the
+    # group is created (see Sourced::Consumer#start_from).
+    StartFrom = StartPoint | Interface[:call]
+
     # An arbitrary JSON-native value: scalars, and arrays/hashes of them, all
     # the way down. Use it for message attributes whose shape isn't known up
     # front but which still have to survive a round trip through the store's
