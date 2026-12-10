@@ -1758,7 +1758,7 @@ store = Sourced.store
 
 # Pass reactor classes directly
 store.stop_consumer_group(CourseDecider)
-store.reset_consumer_group(CourseDecider)  # reprocess from beginning once started
+store.reset_consumer_group(CourseDecider)  # reprocess from its start position once started
 store.start_consumer_group(CourseDecider)
 store.consumer_group_active?(CourseDecider)  # => true while workers claim it (active or retrying)
 
@@ -1795,6 +1795,42 @@ A group runs under one set of message types and partition keys, its rule, record
 - The store's housekeeping (`Store#maintain`), which the stale claim reaper runs where workers run (only on the leader, when the dispatcher is deferred to one), takes its process's groups under its rule on its first tick, and checks again every tick. Taking a group marks the partitions with messages pending under the new types, including messages of a new type already in the log, so they're processed without a reset.
 - Workers whose reactor claims other types (the previous deploy's, during a rolling deploy) stop claiming the group, logging a warning, and leave it to the workers that took it. When workers of two deploys run at once, the group passes between them on each one's ticks; a group taken by a process since gone (ex. an old worker restarted mid-deploy) comes back to the running workers within a tick.
 - Types a reactor only evolves (its history) don't count: adding one to a Decider changes nothing here. A Projector that evolves a new type still needs a reset, to rebuild its saved projections.
+- A newly claimed type is processed from each partition's cursor, which is neither the whole history nor only what comes next. When a type the group takes has messages in the log after its start position, the takeover logs a warning naming the group and the type (see [Where a new group starts](#where-a-new-group-starts)).
+
+### Where a new group starts
+
+A new consumer group processes the whole log by default. A reactor with side effects usually shouldn't: a new "email the customer when the order is ready" reactor would email every past customer. `start_from` declares where a new group starts:
+
+```ruby
+class OrderReadyEmails
+  extend Sourced::Consumer
+  partition_by :order_id
+  start_from :now                     # only messages appended after the group is created
+end
+
+class Billing < Sourced::Decider
+  start_from Time.utc(2027, 1, 1)     # the first message created at or after it
+end
+
+class Legacy < Sourced::Projector::StateStored
+  start_from position: 120_394        # messages after a log position
+end
+
+class Digest < Sourced::Decider
+  start_from -> { Time.now - 3600 }   # called once, when the group is created
+end
+```
+
+The default is `:beginning`. Duck-typed reactors can define `self.start_from` too.
+
+- **It applies once.** The store turns the setting into a position when it first registers the group, and keeps it as the group's start position. A group that exists ignores the setting, so changing it does nothing.
+- **Only claiming starts there.** A reactor's history reads are unbounded, so a Decider or Machine starting at `:now` still decides with its partition's full history, invariants included.
+- **Times are approximate.** A `Time` starts just before the first message, by log position, created at or after it. A message appended with an earlier `created_at` than messages before it can still be processed, even if it's from before the time.
+- **A reset rewinds to the start position**, not to the beginning of the log: a group created at `:now` replays what it processed, not the history it skipped.
+- **Renaming a group creates a new one.** A renamed side-effecting reactor declared `start_from :now` doesn't replay the log, but it also drops whatever the old group hadn't processed yet.
+- **Projectors that start late build partial read models.** A `Projector::StateStored` only evolves what it claims. A `Projector::EventSourced` rebuilds each partition from full history, but only partitions with new messages.
+- **Queues** (id-partitioned, exclusive reactors) start there too: messages queued before the group is created are never claimed. A queue usually wants `:beginning`.
+- **A new reaction to existing events belongs in a new reactor.** A reactor's cursors only move with what it claims. Adding `reaction OrderReady => SendEmail` to an `Orders` decider that emits `OrderReady` but didn't react to it before makes each partition process the `OrderReady` events after its last command, which were appended before the reaction existed. Put a new side-effecting reaction to existing events in a new reactor with `start_from :now`. The store logs a warning when an existing group starts claiming a type that already has messages in the log.
 
 ### Consumer group statuses
 
@@ -1838,7 +1874,7 @@ To replay a group, stop it, reset it, and start it again:
 ```ruby
 Sourced.stop_consumer_group(CourseDecider, 'rebuilding projections')
 Sourced.reset_consumer_group(CourseDecider)  # offsets rewound; still stopped
-Sourced.start_consumer_group(CourseDecider)  # reprocesses from the beginning
+Sourced.start_consumer_group(CourseDecider)  # reprocesses from its start position
 ```
 
 Each partition's claims up to where its cursor was before the reset come back with `replaying: true`.
