@@ -243,23 +243,7 @@ module Sourced
     # mounted parts' +on_final+, and +stopped+ (from each top-level state).
     # @api private
     def self.machine_transitions(machine)
-      tree = machine.tree
-      pairs = tree.all_nodes.flat_map do |node|
-        definitions = node.commands.values + node.ons.values + node.children_joins.map(&:definition)
-        targets = definitions.flat_map(&:state_targets)
-        targets += (node.always + node.dones).map(&:target)
-        targets += node.invokes.flat_map { |spec| spec.on_done.values }
-        own = targets.map { |handle| [node, tree.resolve(node, handle)] }
-        mounted = node.regions.flat_map do |region|
-          region.on_final.map { |final, handle| [region.nodes.fetch(final), tree.resolve(node, handle)] }
-        end
-        own + mounted
-      end
-      if machine.stop_state
-        stop = tree.root.nodes.fetch(machine.stop_state)
-        pairs += tree.root.nodes.each_value.reject { |node| node.equal?(stop) }.map { |node| [node, stop] }
-      end
-      pairs
+      machine.tree.transitions.map { |source, target, _| [source, target] }
     end
 
     # Whether a transition from +source+ to +target+ can leave +node+, by the

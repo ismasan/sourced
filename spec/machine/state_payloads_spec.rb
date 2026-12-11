@@ -53,6 +53,33 @@ module MachineStatePayloadsTest
     state(:opened) { region :payment, PaymentMachine }
   end
 
+  # Blockless entry and after take the entering state's attributes.
+  class NotifyingMachine < Sourced::Machine
+    partition_by :order_id
+
+    Place = Command(:place) { attribute :amount, Integer }
+    Notify = Command(:notify) { attribute :amount, Integer }
+    Pay = Command(:pay) { attribute :card, String }
+    Placed = State(:placed) { attribute :amount, Integer }
+    Paying = State(:paying) { attribute :card, String }
+
+    initial do
+      command(Place => Placed) { |_order, cmd| event Placed, amount: cmd.payload.amount }
+    end
+
+    state Placed do
+      entry Notify
+      after(60 => Notify)
+      command(Notify) { nil }
+      # Entered only by Placed's events: its regions' states move among
+      # themselves, so their events never enter Placed.
+      region :payment do
+        initial { command Pay => Paying }
+        state Paying
+      end
+    end
+  end
+
   # A child whose states are named like its generated messages.
   class FinishingChild < Sourced::Machine
     partition_by :order_id
@@ -345,6 +372,68 @@ RSpec.describe 'Sourced::Machine state payloads' do
           final paid
         end.validate!
       end.to raise_error(Sourced::Machine::DefinitionError, /on .* moves to .*:paid without a block, and .* has no amount to fill it/)
+    end
+  end
+
+  describe 'blockless entry and after' do
+    let(:notifying) { MachineStatePayloadsTest::NotifyingMachine }
+
+    it "dispatch their commands with the entering state's attributes" do
+      instance = notifying.new(order_id: 'o1')
+      placed, = instance.decide(notifying::Place.new(payload: { order_id: 'o1', amount: 5 }))
+      dispatched = instance.__react(placed)
+
+      expect(dispatched.map { |m| [m.class, m.payload.to_h] })
+        .to eq([[notifying::Notify, { order_id: 'o1', amount: 5 }]] * 2)
+    end
+
+    it "aren't held to the events of states their state's regions enter" do
+      expect { notifying.validate! }.not_to raise_error
+    end
+
+    it "refuse a command the events entering the state can't fill" do
+      notify = nil
+      machine = build do
+        notify = Command(:notify) { attribute :amount, Integer }
+        go = Command(:go)
+        initial { command go => :waiting }
+        state(:waiting) { entry notify }
+      end
+
+      expect { machine.validate! }
+        .to raise_error(Sourced::Machine::DefinitionError,
+                        /waiting's entry dispatches .* without a block, taking .*::Waiting.s attributes \(it enters waiting\), and .*::Waiting has no amount to fill it/)
+    end
+
+    it "check a part's default state against the compound state's event, which enters it" do
+      owner = build {}
+      part = Class.new(Sourced::Machine::Part) do
+        part_of owner, prefix: 'checkout'
+        notify = Command(:notify) { attribute :amount, Integer }
+        started(State(:reviewing) { attribute :amount, Integer }) { entry notify }
+      end
+      owner.class_eval do
+        go = Command(:go)
+        initial { command go => part }
+        state part
+      end
+
+      expect { owner.validate! }
+        .to raise_error(Sourced::Machine::DefinitionError,
+                        /checkout\.reviewing's entry dispatches .* without a block, taking .*'s attributes \(it enters checkout\.reviewing\), and .* has no amount to fill it/)
+    end
+
+    it 'leave exit to the partition keys, as the event at hand leaves the state' do
+      machine = build do
+        notify = Command(:notify) { attribute :amount, Integer }
+        place = Command(:place) { attribute :amount, Integer }
+        placed = State(:placed) { attribute :amount, Integer }
+        initial { command place => placed }
+        state(placed) { exit notify }
+      end
+
+      expect { machine.validate! }
+        .to raise_error(Sourced::Machine::DefinitionError, /placed's exit dispatches .* without a block, so it can't fill .*'s amount/)
     end
   end
 

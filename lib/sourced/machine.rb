@@ -1721,9 +1721,9 @@ module Sourced
             __check_blockless_move!(definition, "on #{definition.command_class}")
           end
           __check_transient!(node) if node.transient?
-          node.afters.each { |timer| __check_timer!(node, timer, accepted) }
-          node.entries.each { |action| __check_action!(node, 'entry', action) }
-          node.exits.each { |action| __check_action!(node, 'exit', action) }
+          node.afters.each { |timer| __check_timer!(tree, node, timer, accepted) }
+          node.entries.each { |action| __check_action!(tree, node, 'entry', action) }
+          node.exits.each { |action| __check_action!(nil, node, 'exit', action) }
           node.always.each do |eventless|
             __check_target!(tree, node, eventless.target)
             __check_filled_state!("#{node.label}'s always", eventless.target.state)
@@ -1836,19 +1836,34 @@ module Sourced
       end
 
       # A timer's commands are accepted somewhere, or they'd never be handled.
-      # Without a block, they're built from the partition keys alone.
-      def __check_timer!(node, timer, accepted)
+      # Without a block, they're built from the event entering the state.
+      def __check_timer!(tree, node, timer, accepted)
         label = "#{node.label}'s after(#{timer.label})"
         timer.commands.each do |command|
           raise DefinitionError, "#{self}: #{label} dispatches #{command}, which no state accepts" unless accepted.include?(command)
-          __check_fillable!(label, command) unless timer.block
+          __check_dispatched!(tree, node, label, command) unless timer.block
         end
       end
 
-      def __check_action!(node, what, action)
+      # A blockless +entry+ dispatches its commands built from the event
+      # entering the state; a blockless +exit+, from the partition keys
+      # (+tree+ nil), as the event at hand is the one leaving it.
+      def __check_action!(tree, node, what, action)
         return if action.block
 
-        action.outputs.messages.each { |message_class| __check_fillable!("#{node.label}'s #{what}", message_class) }
+        action.outputs.messages.each { |message_class| __check_dispatched!(tree, node, "#{node.label}'s #{what}", message_class) }
+      end
+
+      # What a blockless action dispatches takes the attributes of the same
+      # names from each class whose event can enter +node+ ({Tree#entered_by}),
+      # or else the partition keys only (+tree+ nil).
+      def __check_dispatched!(tree, node, label, message_class)
+        return __check_fillable!(label, message_class) unless tree
+
+        tree.entered_by(node).each do |entering|
+          __check_fill!(message_class, entering, "#{label} dispatches #{message_class} without a block, " \
+                                                 "taking #{entering}'s attributes (it enters #{node.path})")
+        end
       end
 
       # States share their type namespace with the machine's commands and
@@ -1879,20 +1894,26 @@ module Sourced
         handle = definition.targets.first.state
         return __check_filled_state!(label, handle) unless trigger
 
-        given = PartitionSchema.attributes_of(trigger)
-        required = (handle::Payload._schema.resolve({}).errors || {}).keys
-        PartitionSchema.attributes_of(handle).except(*partition_keys).each do |name, (type, _)|
+        __check_fill!(handle, trigger, "#{label} moves to #{handle} without a block")
+      end
+
+      # +target+ built from +source+'s attributes of the same names (and the
+      # partition keys): +target+'s others must be optional, and each one it
+      # takes a subtype of +target+'s, required where +target+'s is.
+      # @param what [String] the step, for errors
+      def __check_fill!(target, source, what)
+        given = PartitionSchema.attributes_of(source)
+        required = (target::Payload._schema.resolve({}).errors || {}).keys
+        PartitionSchema.attributes_of(target).except(*partition_keys).each do |name, (type, _)|
           unless (source_type, optional = given[name])
             next unless required.include?(name)
 
-            raise DefinitionError, "#{self}: #{label} moves to #{handle} without a block, " \
-                                   "and #{trigger} has no #{name} to fill it"
+            raise DefinitionError, "#{self}: #{what}, and #{source} has no #{name} to fill it"
           end
           next if source_type <= type && !(optional && required.include?(name))
 
-          raise DefinitionError, "#{self}: #{label} moves to #{handle} without a block, " \
-                                 "but #{trigger}'s #{name} (#{source_type.inspect}#{', optional' if optional}) " \
-                                 "can't fill #{handle}'s (#{type.inspect})"
+          raise DefinitionError, "#{self}: #{what}, but #{source}'s #{name} " \
+                                 "(#{source_type.inspect}#{', optional' if optional}) can't fill #{target}'s (#{type.inspect})"
         end
       end
 
@@ -2233,7 +2254,7 @@ module Sourced
           transition = message.transition
           transition.exited.each do |path|
             left = tree.node_at(path, message)
-            left.exits.each { |action| run_action(action, message, "#{left.path} exit") }
+            left.exits.each { |action| run_action(action, message, "#{left.path} exit", derive: false) }
             left.invokes.each { |spec| stop_children(spec.machine, at: left.path) }
           end
           entered = transition.entered.map { |path| tree.node_at(path, message) }
@@ -2426,12 +2447,12 @@ module Sourced
       @handler = nil
     end
 
-    # A blockless handler's state: the trigger's attributes the state
-    # declares (checked by +validate!+), the partition keys aside.
-    def derived_payload(handle, message)
+    # What a blockless step builds from +message+: its attributes that
+    # +message_class+ declares (checked by +validate!+), the partition keys aside.
+    def derived_payload(message_class, message)
       return Plumb::BLANK_HASH unless message
 
-      message.payload.to_h.slice(*handle.payload_attribute_names).except(*self.class.partition_keys)
+      message.payload.to_h.slice(*message_class.payload_attribute_names).except(*self.class.partition_keys)
     end
 
     def declared(definition) = [*definition.state_targets, *definition.outputs, *(definition.optional? ? ['nil'] : [])].join(' | ')
@@ -2516,12 +2537,17 @@ module Sourced
     # Run an +entry+, +exit+ or +after+ action, holding what it dispatches to its outputs.
     # @param action [Action, StaticAfter, ComputedAfter]
     # @return [Array<Dispatcher>] what it dispatched
-    def run_action(action, transition, label)
+    # Without a block, each output takes the attributes of the same names
+    # from +transition+ when it's the event entering the state (+derive+),
+    # else the partition keys only.
+    def run_action(action, transition, label, derive: true)
       __checking_outputs(action.outputs, label) do
         if action.block
           instance_exec(context, transition, &action.block)
         else
-          action.outputs.messages.each { |message_class| dispatch message_class }
+          action.outputs.messages.each do |message_class|
+            dispatch message_class, derive ? derived_payload(message_class, transition) : Plumb::BLANK_HASH
+          end
         end
         EMPTY_ARRAY # its block's return value isn't appended
       end

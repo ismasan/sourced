@@ -1203,7 +1203,7 @@ RSpec.describe Sourced::Machine do
       expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /dispatches MachineTest::Expire, which no state accepts/)
     end
 
-    it 'rejects blockless timers whose commands need more than the partition keys' do
+    it "rejects blockless timers whose commands need more than the entering state's attributes" do
       timed = machine do
         initial { command OpenCart => :open }
         state(:open) do
@@ -1211,7 +1211,7 @@ RSpec.describe Sourced::Machine do
           command(AddItem) { nil }
         end
       end
-      expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /without a block, so it can't fill MachineTest::AddItem's sku, qty, unit_price/)
+      expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /open's after\(60s\) dispatches MachineTest::AddItem without a block, taking .*::Open's attributes \(it enters open\), and .*::Open has no sku to fill it/)
 
       with_block = machine do
         initial { command OpenCart => :open }
