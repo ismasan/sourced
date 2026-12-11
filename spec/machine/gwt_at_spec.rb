@@ -133,38 +133,69 @@ RSpec.describe 'GWT at' do
   let(:supplier) { tour::SupplierMachine }
 
 
-  def summary(messages) = messages.map { |msg| { class: msg.class, payload: msg.payload.to_h } }
+  def summary(messages) = messages.map { |msg| { class: msg.class, payload: msg.payload.to_h, transition: msg.transition.to_h } }
+
+  # The state event a transition appends: +keys+ as its payload.
+  def state(klass, trigger:, source:, target:, exited:, entered:, **keys)
+    klass.new(payload: keys, metadata: Sourced::Machine::Transitional.metadata(trigger:, source:, target:, exited:, entered:))
+  end
 
   it "appends a machine's own state, from where the history leaves it" do
     gwt = with_reactor(order, order_id: 'o1').at(order::Placed)
 
     expect(summary(gwt.history)).to eq([
       { class: order::Placed,
-        payload: { order_id: 'o1', trigger: 'at', source: 'initial', target: 'placed', exited: [], entered: ['placed'] } }
+        payload: { order_id: 'o1' },
+        transition: { trigger: 'at', source: 'initial', target: 'placed', exited: [], entered: ['placed'] } }
     ])
 
     gwt.when(order::Cancel, order_id: 'o1')
-       .then(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
-                               exited: ['placed'], entered: ['cancelled'])
+       .then(state(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
+                               exited: ['placed'], entered: ['cancelled']))
+  end
+
+  describe 'asserting state events' do
+    let(:cancel) do
+      lambda do
+        with_reactor(order, order_id: 'o1').at(order::Placed).when(order::Cancel, order_id: 'o1')
+      end
+    end
+
+    it 'compares the transition of an expected state event' do
+      right = state(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
+                                      exited: ['placed'], entered: ['cancelled'])
+      wrong = state(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
+                                      exited: [], entered: ['cancelled'])
+
+      cancel.().then(right)
+      expect { cancel.().then(wrong) }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /expected metadata\[:__local\]/)
+    end
+
+    it 'takes a state class and its payload, without its transition' do
+      cancel.().then(order::Cancelled, order_id: 'o1')
+      expect { cancel.().then(order::Cancelled, order_id: 'o2') }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError, /expected payload/)
+    end
   end
 
   it "positions a part's state in a region, entering its ancestors" do
     gwt = with_reactor(order, order_id: 'o1').at(payment::Authorizing)
 
-    expect(gwt.history.map { |msg| msg.payload.to_h.slice(:source, :target, :exited, :entered) }).to eq([
+    expect(gwt.history.map { |msg| msg.transition.to_h.slice(:source, :target, :exited, :entered) }).to eq([
       { source: 'initial', target: 'placed.payment.authorizing', exited: [], entered: ['placed', 'placed.payment.authorizing'] }
     ])
 
     gwt.when(payment::Capture, order_id: 'o1')
-       .then(payment::Captured, order_id: 'o1', trigger: payment::Capture.type, source: 'placed.payment.authorizing',
+       .then(state(payment::Captured, order_id: 'o1', trigger: payment::Capture.type, source: 'placed.payment.authorizing',
                                 target: 'placed.payment.captured', exited: ['placed.payment.authorizing'],
-                                entered: ['placed.payment.captured'])
+                                entered: ['placed.payment.captured']))
   end
 
   it 'moves within the active region when the machine is already in its state' do
     gwt = with_reactor(order, order_id: 'o1').at(order::Placed).at(payment::Captured)
 
-    expect(gwt.history.last.payload.to_h.slice(:source, :exited, :entered)).to eq(
+    expect(gwt.history.last.transition.to_h.slice(:source, :exited, :entered)).to eq(
       source: 'placed.payment.initial', exited: [], entered: ['placed.payment.captured']
     )
   end
@@ -172,18 +203,18 @@ RSpec.describe 'GWT at' do
   it "enters a compound state's default sub-states" do
     gwt = with_reactor(order, order_id: 'o1').at(order::ReviewingMachine)
 
-    expect(gwt.history.last.payload.entered).to eq(['reviewing', 'reviewing.drafting', 'reviewing.drafting.blank'])
+    expect(gwt.history.last.transition.entered).to eq(['reviewing', 'reviewing.drafting', 'reviewing.drafting.blank'])
 
     gwt.when(review::Approve, order_id: 'o1')
-       .then(review::Approved, order_id: 'o1', trigger: review::Approve.type, source: 'reviewing.drafting',
+       .then(state(review::Approved, order_id: 'o1', trigger: review::Approve.type, source: 'reviewing.drafting',
                                target: 'reviewing.approved', exited: ['reviewing.drafting.blank', 'reviewing.drafting'],
-                               entered: ['reviewing.approved'])
+                               entered: ['reviewing.approved']))
   end
 
   it 'positions nested compound states, leaving what the history entered' do
     gwt = with_reactor(order, order_id: 'o1').at(order::Placed).at(review::Approved)
 
-    expect(gwt.history.last.payload.to_h.slice(:source, :exited, :entered)).to eq(
+    expect(gwt.history.last.transition.to_h.slice(:source, :exited, :entered)).to eq(
       source: 'placed', exited: ['placed'], entered: ['reviewing', 'reviewing.approved']
     )
   end
@@ -194,9 +225,9 @@ RSpec.describe 'GWT at' do
       .given(order::Noted, order_id: 'o1', note: 'gift')
       .at(shipping::Shipped)
       .when(order::Cancel, order_id: 'o1')
-      .then(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
+      .then(state(order::Cancelled, order_id: 'o1', trigger: order::Cancel.type, source: 'placed', target: 'cancelled',
                               exited: ['placed.payment.authorizing', 'placed.shipping.shipped', 'placed'],
-                              entered: ['cancelled'])
+                              entered: ['cancelled']))
       .then { |result| expect(result.context[:notes]).to eq(['gift']) }
   end
 
@@ -227,9 +258,9 @@ RSpec.describe 'GWT at' do
       with_reactor(tour, tour_id: 't1')
         .at('booking.primary.holding')
         .when(supplier::ConfirmHold, tour_id: 't1')
-        .then(supplier::Held, tour_id: 't1', trigger: supplier::ConfirmHold.type, source: 'booking.primary.holding',
+        .then(state(supplier::Held, tour_id: 't1', trigger: supplier::ConfirmHold.type, source: 'booking.primary.holding',
                               target: 'booking.primary.held', exited: ['booking.primary.holding'],
-                              entered: ['booking.primary.held'])
+                              entered: ['booking.primary.held']))
     end
   end
 

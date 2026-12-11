@@ -370,7 +370,7 @@ module MachineChartTest
         expect(chart[:states]['done'][:status]).to eq(active: false, visited: false, entered_by: nil)
 
         entered = trip.machine.entered_by
-        expect(entered.payload).to have_attributes(trigger: t(:book), target: 'booked')
+        expect(entered.transition).to have_attributes(trigger: t(:book), target: 'booked')
         expect(booked[:status]).to eq(
           active: true, visited: true,
           entered_by: { id: entered.id, type: t('trip_machine.runtime.booked'), at: entered.created_at.utc.iso8601(6) }

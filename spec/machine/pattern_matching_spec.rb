@@ -143,7 +143,10 @@ module MachinePatternMatchingTest
       end
 
       it 'matches its own events, as a class' do
-        event = M::Placed.new(payload: { order_id: 'o1', trigger: 'x', source: 'initial', target: 'placed', exited: [], entered: ['placed'] })
+        event = M::Placed.new(
+          payload: { order_id: 'o1' },
+          metadata: Sourced::Machine::Transitional.metadata(trigger: 'x', source: 'initial', target: 'placed', exited: [], entered: ['placed'])
+        )
         expect(M::Placed === event).to be(true)
         expect(M::Cancelled === event).to be(false)
         expect(M::Placed === M::Placed).to be(true)

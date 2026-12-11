@@ -385,7 +385,7 @@ RSpec.describe 'Sourced::Machine regions' do
       append = actions.find { |a| Sourced::Actions::Append === a && a.guard }
 
       expect(source).to eq(command)
-      expect(append.messages.map { |m| m.payload.trigger }).to eq([CapturePayment.type, 'done'])
+      expect(append.messages.map { |m| m.transition.trigger }).to eq([CapturePayment.type, 'done'])
       expect(append.guard).to eq(guard)
     end
 

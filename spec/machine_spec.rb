@@ -256,12 +256,53 @@ RSpec.describe Sourced::Machine do
   end
 
   describe 'state classes' do
-    it 'are events typed under the runtime segment, with the partition keys and the transition attributes' do
+    it 'are events typed under the runtime segment, with the partition keys as their payload' do
       expect(CartMachine::Open).to be < Sourced::Machine::State
       expect(CartMachine::Open.type).to eq('machine_test.cart_machine.runtime.open')
-      expect(CartMachine::Open.payload_attribute_names)
-        .to contain_exactly(:cart_id, :trigger, :source, :target, :exited, :entered)
+      expect(CartMachine::Open.payload_attribute_names).to contain_exactly(:cart_id)
       expect(Sourced::Message.registry['machine_test.cart_machine.runtime.open']).to equal(CartMachine::Open)
+    end
+
+    describe 'transitions' do
+      let(:open) do
+        CartMachine.new(cart_id: 'c1').decide(OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' })).find { |e| CartMachine::Open === e }
+      end
+
+      it 'carry their transition in local metadata' do
+        expect(open.transition).to eq(Sourced::Machine::Transition.new(
+          trigger: OpenCart.type, source: 'initial', target: 'open', exited: [], entered: ['open']
+        ))
+        expect(open.metadata[:__local]).to eq(transition: open.transition)
+      end
+
+      it "can't be built without one" do
+        expect { CartMachine::Open.new(payload: { cart_id: 'c1' }) }
+          .to raise_error(Sourced::Machine::MissingTransitionError, /CartMachine::Open needs its transition/)
+        expect { CartMachine::Open.new(payload: { cart_id: 'c1' }, metadata: { channel: 'web' }) }
+          .to raise_error(Sourced::Machine::MissingTransitionError)
+      end
+
+      it 'are invalid with a malformed one' do
+        evt = CartMachine::Open.new(payload: { cart_id: 'c1' }, metadata: { __local: { transition: { trigger: 1 } } })
+        expect(evt).not_to be_valid
+      end
+
+      it "aren't copied onto messages correlated from them" do
+        command = open.correlate(Checkout.new(payload: { cart_id: 'c1' }))
+        expect(command.metadata).not_to have_key(:__local)
+        expect(open.with_metadata(channel: 'web').transition).to eq(open.transition)
+      end
+
+      it 'round-trip through the store, typed, with the rest of the metadata' do
+        store = Sourced::Store.new(Sequel.sqlite).tap(&:install!)
+        store.append(open.with_metadata(channel: 'web', actor: { id: 1, roles: %w[admin] }, tries: [1, 2]))
+        stored = store.read_all(limit: 1).messages.first
+
+        expect(stored.transition).to eq(open.transition)
+        expect(stored.metadata).to include(
+          channel: 'web', actor: { id: 1, roles: %w[admin] }, tries: [1, 2], __local: { transition: open.transition }
+        )
+      end
     end
 
     it 'are their own handles' do
@@ -640,9 +681,7 @@ RSpec.describe Sourced::Machine do
 
     it "raises on a transition to a path that isn't in the chart" do
       instance = CartMachine.new(cart_id: 'c1')
-      stray = CartMachine::Open.new(payload: {
-        cart_id: 'c1', trigger: 'machine_test.open_cart', source: 'initial', target: 'nowhere', exited: [], entered: %w[nowhere]
-      })
+      stray = moved(CartMachine, 'machine_test.open_cart', from: 'initial', to: 'open', entered: %w[nowhere], cart_id: 'c1')
 
       expect { instance.evolve([stray]) }.to raise_error(Sourced::Machine::Error, /no state at "nowhere"/)
     end
@@ -1173,7 +1212,7 @@ RSpec.describe Sourced::Machine do
       end
 
       def value = TimerMachine.load(store:, cart_id: 'c1').value
-      def targets = store.read_all(limit: 50).messages.filter_map { |m| m.payload.target if TimerMachine.transition_classes.include?(m.class) }
+      def targets = store.read_all(limit: 50).messages.filter_map { |m| m.transition.target if TimerMachine.transition_classes.include?(m.class) }
 
       before do
         store.append(OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' }))
@@ -1352,7 +1391,7 @@ RSpec.describe Sourced::Machine do
         _cmd, reactor, events = Sourced.handle!(CartMachine, OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' }), store:)
 
         expect(events.map(&:class)).to eq([CartOpened, CartMachine::Open])
-        expect(events.last.payload.target).to eq('open')
+        expect(events.last.transition.target).to eq('open')
         expect(reactor.machine.value).to eq(CartMachine::Open)
       end
 

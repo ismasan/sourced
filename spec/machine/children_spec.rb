@@ -243,7 +243,7 @@ module MachineChildrenTest
       initial { command Charge => :charging }
       state :charging do
         start PaymentMachine do
-          payload { |_order, state| { payment_id: "pay-#{state.payload.target}" } }
+          payload { |_order, state| { payment_id: "pay-#{state.transition.target}" } }
           on_done PaymentMachine::Captured => :paid
           on_done PaymentMachine::Declined => :declined
         end
@@ -332,7 +332,7 @@ module MachineChildrenTest
     def transitions(machine) = log.select { |m| Sourced::Machine::State === m && machine.transition_classes.include?(m.class) }
 
     def moves(machine) = transitions(machine).map do |m|
-      m.payload.to_h.slice(:trigger, :source, :target, :exited, :entered)
+      m.transition.to_h
     end
 
     before { SYNCED.clear }
@@ -346,7 +346,7 @@ module MachineChildrenTest
         expect(LineItemMachine.handled_commands).to include(LineItemMachine::Stop)
 
         expect(LineItemMachine::Started.type).to eq('machine_children_test.line_item_machine.runtime.child.started')
-        expect(LineItemMachine::Started.payload_attribute_names).to include(:order_id, :line_id, :input, :entered)
+        expect(LineItemMachine::Started.payload_attribute_names).to include(:order_id, :line_id, :input, :parent_state)
         expect(LineItemMachine::Finished.type).to eq('machine_children_test.line_item_machine.runtime.child.finished')
         expect(LineItemMachine::Finished.payload_attribute_names).to eq(%i[order_id line_id final])
       end
@@ -357,16 +357,14 @@ module MachineChildrenTest
         expect(line.handles_command?(stop)).to be(false)
         expect(line.available_commands).not_to include(LineItemMachine::Stop)
 
-        line.evolve([LineItemMachine::Started.new(payload: {
-          **keys, input: { sku: 'A1' }, trigger: 'start', source: 'initial', target: 'added', exited: [], entered: ['added']
-                                                  })])
+        line.evolve([started(LineItemMachine, to: 'added', **keys, input: { sku: 'A1' })])
         expect(line.handles_command?(stop)).to be(true)
         expect(line.available_commands).to include(LineItemMachine::Stop)
 
         transitioned, finished, *rest = line.decide(stop)
         expect(rest).to be_empty
-        expect(transitioned.payload).to eq(moved(LineItemMachine, 'stop', from: 'added', to: 'cancelled',
-                                                                          exited: ['added'], **keys).payload)
+        expected = moved(LineItemMachine, 'stop', from: 'added', to: 'cancelled', exited: ['added'], **keys)
+        expect([transitioned.payload, transitioned.transition]).to eq([expected.payload, expected.transition])
         expect(finished.payload.to_h).to eq(**keys, final: 'cancelled')
         expect(line.handles_command?(stop)).to be(false)
         expect(line.available_commands).to be_empty
@@ -392,10 +390,7 @@ module MachineChildrenTest
           .given(moved(OrderMachine, 'machine_children_test.place_order', from: 'initial', to: 'placed',
                                                                           order_id: 'o1'))
           .when(AddLine, order_id: 'o1', line_id: 'l1', sku: 'A1')
-          .then(LineItemMachine::Started.new(payload: {
-                                               order_id: 'o1', line_id: 'l1', input: { sku: 'A1' },
-                                               trigger: 'start', source: 'initial', target: 'added', exited: [], entered: ['added']
-                                             }))
+          .then(started(LineItemMachine, to: 'added', order_id: 'o1', line_id: 'l1', input: { sku: 'A1' }))
       end
 
       it 'runs each child in its own partition, evolving the parent facts it needs' do
@@ -496,7 +491,7 @@ module MachineChildrenTest
       end
 
       it 'builds the payload from the context and the event that entered the state' do
-        awaiting = transitions(BillingMachine).find { |m| m.payload.target == 'awaiting_payment' }
+        awaiting = transitions(BillingMachine).find { |m| m.transition.target == 'awaiting_payment' }
         (amount, state), *others = PAYLOAD_CALLS
         expect(others).to be_empty
         expect(amount).to eq('100')
@@ -517,11 +512,11 @@ module MachineChildrenTest
       end
 
       it 'starts the child in the decision that enters the state' do
-        awaiting = transitions(BillingMachine).find { |m| m.payload.target == 'awaiting_payment' }
+        awaiting = transitions(BillingMachine).find { |m| m.transition.target == 'awaiting_payment' }
         started, *others = log.grep(PaymentMachine::Started)
         expect(others).to be_empty
         expect(started.causation_id).to eq(awaiting.causation_id)
-        expect(started.payload.to_h).to include(trigger: 'start', target: 'requested', entered: ['requested'])
+        expect(started.transition.to_h).to include(trigger: 'start', target: 'requested', entered: ['requested'])
         expect(payment_ids.size).to eq(1)
         expect(log.grep(ChargeCard).map { |m| m.payload.amount }).to eq(['100'])
       end
@@ -623,10 +618,7 @@ module MachineChildrenTest
 
       it 'decides a child finishing for its placement alone' do
         started = lambda do |at|
-          PaymentMachine::Started.new(payload: {
-            order_id: 'o1', payment_id: "pay-#{at}", parent_state: at,
-            trigger: 'start', source: 'initial', target: 'requested', exited: [], entered: ['requested']
-          })
+          started(PaymentMachine, to: 'requested', order_id: 'o1', payment_id: "pay-#{at}", parent_state: at)
         end
 
         with_reactor(ProvidersMachine, order_id: 'o1')
@@ -647,7 +639,7 @@ module MachineChildrenTest
         expect(instance.machine.children(PaymentMachine).map { |ref| [ref.at, ref.keys] })
           .to eq([[primary, { payment_id: "pay-#{primary}" }], [backup, { payment_id: "pay-#{backup}" }]])
         expect(instance.machine.children(PaymentMachine).map(&:entry_id))
-          .to eq(transitions(ProvidersMachine).select { |m| m.payload.target.end_with?('charging') }.map(&:id))
+          .to eq(transitions(ProvidersMachine).select { |m| m.transition.target.end_with?('charging') }.map(&:id))
 
         children = instance.to_h[:children]
         expect(children.map { |c| [c[:kind], c[:state], c[:status][:instances].map { |i| i[:keys]['payment_id'] }] })
@@ -732,7 +724,7 @@ module MachineChildrenTest
 
         instance.evolve([SessionMachine::Finished.new(payload: { **keys, session_id: 's1', final: 'ended' })])
         closed = instance.__decide_eventless
-        expect(closed.map { |evt| evt.payload.target }).to eq(['closed'])
+        expect(closed.map { |evt| evt.transition.target }).to eq(['closed'])
       end
     end
 
@@ -744,10 +736,11 @@ module MachineChildrenTest
       def shipping = ShippingMachine.load(store:, order_id: 'o1')
 
       def started(**keys)
-        ParcelMachine::Started.new(payload: {
-          **keys, input: {}, trigger: 'start', source: 'initial', target: 'preparing',
-                                     exited: [], entered: %w[preparing preparing.packing]
-                                   })
+        ParcelMachine::Started.new(
+          payload: { **keys, input: {} },
+          metadata: Sourced::Machine::Transitional.metadata(trigger: 'start', source: 'initial', target: 'preparing',
+                                                            exited: [], entered: %w[preparing preparing.packing])
+        )
       end
 
       it 'is started into its start and the nested start below it' do
@@ -781,7 +774,7 @@ module MachineChildrenTest
         parcel.evolve([started(**keys)])
 
         transitioned, finished = parcel.decide(ParcelMachine::Stop.new(payload: keys))
-        expect(transitioned.payload.to_h.slice(:trigger, :source, :target, :exited, :entered)).to eq(
+        expect(transitioned.transition.to_h).to eq(
           trigger: 'stop', source: 'preparing', target: 'cancelled',
           exited: %w[preparing.packing preparing], entered: ['cancelled']
         )
@@ -892,7 +885,7 @@ module MachineChildrenTest
           expect(started_lines(parent.new(order_id: 'o1').decide(lines('l1', 'l2')))).to eq(%w[l1 l2])
           placed, *rest = parent.new(order_id: 'o1').decide(lines)
           expect(rest).to be_empty
-          expect(placed.payload.target).to eq('placed')
+          expect(placed.transition.target).to eq('placed')
         end
 
         it 'refuses to start a machine starts: does not declare' do
@@ -920,7 +913,7 @@ module MachineChildrenTest
         end
 
         started, moved = parent.new(order_id: 'o1').__decide_on(LineRequested.new(payload: { order_id: 'o1', line_id: 'l1', sku: 'A1' }))
-        expect(moved.payload.target).to eq('requested')
+        expect(moved.transition.target).to eq('requested')
         expect(started.payload.to_h).to include(line_id: 'l1', input: { sku: 'A1' })
       end
 
@@ -930,8 +923,11 @@ module MachineChildrenTest
         def parcel_done(parent)
           instance = parent.new(order_id: 'o1')
           instance.evolve([
-            ParcelMachine::Started.new(payload: { **keys, trigger: 'start', source: 'initial', target: 'preparing',
-                                                          exited: [], entered: %w[preparing preparing.packing] }),
+            ParcelMachine::Started.new(
+              payload: keys,
+              metadata: Sourced::Machine::Transitional.metadata(trigger: 'start', source: 'initial', target: 'preparing',
+                                                                exited: [], entered: %w[preparing preparing.packing])
+            ),
             ParcelMachine::Finished.new(payload: { **keys, final: 'shipped' })
           ])
           instance.__decide_eventless
@@ -948,7 +944,7 @@ module MachineChildrenTest
 
           started, moved = parcel_done(parent)
           expect(started.payload.line_id).to eq('returns')
-          expect(moved.payload.target).to eq('shipped')
+          expect(moved.transition.target).to eq('shipped')
         end
 
         it 'starts without a block a child keyed by ours alone' do
@@ -964,7 +960,7 @@ module MachineChildrenTest
           started, moved = parcel_done(parent)
           expect(started).to be_a(child::Started)
           expect(started.payload.to_h).to include(order_id: 'o1', input: {})
-          expect(moved.payload.target).to eq('shipped')
+          expect(moved.transition.target).to eq('shipped')
         end
 
         it 'has no message to take other keys from' do
@@ -1040,7 +1036,7 @@ module MachineChildrenTest
 
           instance.evolve([finished('l2')])
           done = instance.__decide_eventless
-          expect(done.map { |evt| evt.payload.target }).to eq(['done'])
+          expect(done.map { |evt| evt.transition.target }).to eq(['done'])
           instance.evolve(done)
           expect(instance.__react(done.first).map { |cmd| [cmd.class, cmd.payload.line_id] })
             .to eq([[LineItemMachine::Stop, 'by-state']])

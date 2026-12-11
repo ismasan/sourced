@@ -445,7 +445,7 @@ RSpec.describe Sourced::Machine::Part do
       instance = owner.new(payroll_id: 'p1')
       events = instance.decide(choose.new(payload: { payroll_id: 'p1' }))
       expect(events.map(&:class)).to eq([review::State])
-      expect(events.last.payload.entered).to eq(%w[review review.open])
+      expect(events.last.transition.entered).to eq(%w[review review.open])
     end
 
     it 'takes anything responding to to_state_handle as a target' do
@@ -535,7 +535,7 @@ RSpec.describe Sourced::Machine::Part do
     it "evolves only transitions to the part's compound state, not those straight to its sub-states" do
       projection = Class.new(Sourced::Projector::Inline) do
         context { [] }
-        evolve(MachinePartsTest::Payroll::PendingMachine) { |context, evt| context << evt.payload.entered }
+        evolve(MachinePartsTest::Payroll::PendingMachine) { |context, evt| context << evt.transition.entered }
       end
       events = decided
 
@@ -573,7 +573,8 @@ RSpec.describe Sourced::Machine::Part do
 
       expect(entered).to be_a(pending::State)
       expect(pending::State === entered).to be(true)
-      expect(entered.payload.to_h).to include(payroll_id: 'p1', run: 1, target: 'pending', entered: %w[pending pending.queued])
+      expect(entered.payload.to_h).to eq(payroll_id: 'p1', run: 1)
+      expect(entered.transition).to have_attributes(target: 'pending', entered: %w[pending pending.queued])
       expect(payroll.load(store:, **keys).value).to eq(pending::State => { pending::Queued => { check: :initial } })
     end
 

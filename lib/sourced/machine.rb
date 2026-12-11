@@ -11,8 +11,9 @@ module Sourced
   # state lists the commands it accepts, and the states each command
   # may move the machine to. A state is also an event class: every move
   # appends one event of the target state's class
-  # (+<type_prefix>.runtime.<name>+), whose payload says which states it
-  # left and entered; the machine's position is replayed from those. Domain
+  # (+<type_prefix>.runtime.<name>+), whose {Transition} (in its local
+  # metadata) says which states it left and entered; the machine's position
+  # is replayed from those. Domain
   # facts are data events, which only change the domain +context+:
   #
   #   class OrderMachine < Sourced::Machine
@@ -150,6 +151,10 @@ module Sourced
     # named, ex. two placements of a part.
     AmbiguousRegionError = Class.new(Error)
 
+    # Raised when a state event (or a child's +Started+) is built without
+    # its {Transition}: only a machine moving builds one.
+    MissingTransitionError = Class.new(Error)
+
     INITIAL = :initial
 
     AFTER_PAIR = "'1h' => Command | Other | nil"
@@ -168,6 +173,64 @@ module Sourced
     # The base of the events {.stopped} generates (+Started+, +Finished+).
     ChildEvent = Class.new(Sourced::Event)
 
+    # Where a transition moved its machine: what triggered it, the state it
+    # left from and went to, and the paths it exited and entered. Replay
+    # applies +exited+ / +entered+; it never re-runs transition rules. Typed,
+    # so a transition event's metadata is encoded and decoded through it.
+    class Transition < Sourced::Types::Data
+      attribute :trigger, String
+      attribute :source, String
+      attribute :target, String
+      attribute :exited, Sourced::Types::Array[String]
+      attribute :entered, Sourced::Types::Array[String]
+    end
+
+    # Metadata key, under {Sourced::Message::LOCAL_METADATA_KEY}, of a
+    # transition event's {Transition}. Local metadata isn't copied by
+    # +correlate+, so it stays on the event that moved the machine.
+    TRANSITION_KEY = :transition
+
+    # The events that move a machine ({State}s, and a child's +Started+):
+    # their {Transition} is in their metadata, typed, so the store's codec
+    # encodes and decodes it with the message. Building one without it raises
+    # {MissingTransitionError}.
+    module Transitional
+      JSONValue = Sourced::Message::Types::JSONValue
+
+      Metadata = Sourced::Types::Hash[
+        Sourced::Message::LOCAL_METADATA_KEY => Sourced::Types::Hash[
+          TRANSITION_KEY => Transition,
+          Sourced::Types::Symbol => JSONValue
+        ],
+        Sourced::Types::Symbol => JSONValue
+      ]
+
+      def self.included(base)
+        base.attribute :metadata, Metadata
+      end
+
+      # The metadata a transition event is built with.
+      # @return [Hash]
+      def self.metadata(**transition)
+        { Sourced::Message::LOCAL_METADATA_KEY => { TRANSITION_KEY => Transition.new(transition) } }
+      end
+
+      # @return [Transition]
+      def transition = metadata.dig(Sourced::Message::LOCAL_METADATA_KEY, TRANSITION_KEY)
+
+      private
+
+      def prepare_attributes(attrs)
+        if attrs.dig(:metadata, Sourced::Message::LOCAL_METADATA_KEY, TRANSITION_KEY).nil?
+          raise MissingTransitionError,
+                "#{self.class} needs its transition in metadata[:#{Sourced::Message::LOCAL_METADATA_KEY}][:#{TRANSITION_KEY}]: " \
+                'state events are appended by a machine moving (in specs, use GWT .at)'
+        end
+
+        super
+      end
+    end
+
     # The constants {.stopped} generates.
     CHILD_MESSAGES = %i[Stop Started Finished].freeze
 
@@ -179,8 +242,10 @@ module Sourced
     # definition, so a part mounted twice has each of its states at two
     # paths), transitions target it, and the machine appends it. A part's
     # states are its owner's: typed by the owner's prefix, keyed by its
-    # partition keys. Positions are the paths in the payload, never the class.
+    # partition keys. Positions are the paths in its {Transition}, never the class.
     class State < Sourced::Event
+      include Transitional
+
       # @return [Class<State>] itself: a handle, like a {History}'s +state+
       def self.state = self
 
@@ -225,8 +290,7 @@ module Sourced
       def self.to_s = name || (state ? "#{machine}:#{state_name}" : super)
       def self.inspect = to_s
 
-      # Generate a state class: +machine+'s partition keys and the transition
-      # attributes. A type can be taken over only by a class for the same
+      # Generate a state class: +machine+'s partition keys as its payload. A type can be taken over only by a class for the same
       # machine (a reloaded or redefined one); any other clash raises, since
       # the registry would silently replace it.
       # @api private
@@ -239,7 +303,6 @@ module Sourced
         schema = machine.partition_schema
         klass = define(type) do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
-          Machine.__transition_attributes(self)
         end
         klass.instance_variable_set(:@machine, machine)
         klass.instance_variable_set(:@state_name, state_name)
@@ -1107,8 +1170,9 @@ module Sourced
       # @raise [Error] if a path enters an inactive region
       def apply(event)
         # A region's history is where it was when its state was last left.
-        event.payload.exited.each { |path| @tree.node_at(path, event).regions.each { |region| remember(region) } }
-        event.payload.entered.each do |path|
+        transition = event.transition
+        transition.exited.each { |path| @tree.node_at(path, event).regions.each { |region| remember(region) } }
+        transition.entered.each do |path|
           node = @tree.node_at(path, event)
           raise Error, "#{event.type} #{event.id} enters #{path}, in an inactive region" unless active?(node.region)
 
@@ -1572,11 +1636,11 @@ module Sourced
         schema = partition_schema
         const_set(:Started, ChildEvent.define("#{type_prefix}.runtime.child.started") do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
-          Machine.__transition_attributes(self)
           attribute :input, Sourced::Types::Hash.default { {} }
           # The parent's state that started it, for the parent to tell placements apart.
           attribute :parent_state, (Sourced::Types::String | Sourced::Types::Nil).default(nil)
         end)
+        self::Started.include(Transitional)
         @__started_class = self::Started
         @__finished_class = const_set(:Finished, ChildEvent.define("#{type_prefix}.runtime.child.finished") do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
@@ -1825,17 +1889,6 @@ module Sourced
       end
     end
 
-    # The attributes of a transition: what moved the machine, and the paths it
-    # left and entered.
-    # @api private
-    def self.__transition_attributes(message)
-      message.attribute :trigger, String
-      message.attribute :source, String
-      message.attribute :target, String
-      message.attribute :exited, Sourced::Types::Array[String]
-      message.attribute :entered, Sourced::Types::Array[String]
-    end
-
     attr_reader :partition_values
 
     # @param partition_values [Hash{Symbol => String}]
@@ -2050,12 +2103,13 @@ module Sourced
       __handling_reactions([msg]) do |message|
         if self.class.__transition_class?(message.to_message.class)
           tree = self.class.tree
-          message.payload.exited.each do |path|
+          transition = message.transition
+          transition.exited.each do |path|
             left = tree.node_at(path, message)
             left.exits.each { |action| run_action(action, message, "#{left.path} exit") }
             left.invokes.each { |spec| stop_children(spec.machine, at: left.path) }
           end
-          entered = message.payload.entered.map { |path| tree.node_at(path, message) }
+          entered = transition.entered.map { |path| tree.node_at(path, message) }
           entered.each do |node|
             node.entries.each { |action| run_action(action, message, "#{node.path} entry") }
             start_timers(node, message)
@@ -2111,10 +2165,13 @@ module Sourced
     def transition(source, target, trigger:, history: nil)
       exited, entered = @runtime.transition_sets(source, target, history:)
       klass = target.key
-      __append(klass.new(payload: with_partition_keys(klass, {
-        trigger:, source: source.path, target: target.path,
-        exited: exited.map(&:path), entered: entered.map(&:path)
-      })))
+      __append(klass.new(
+        payload: with_partition_keys(klass, {}),
+        metadata: Transitional.metadata(
+          trigger:, source: source.path, target: target.path,
+          exited: exited.map(&:path), entered: entered.map(&:path)
+        )
+      ))
       final = entered.find { |node| node.final? && node.region.root? }
       return unless final && (finished = self.class.__finished_class)
 
@@ -2289,10 +2346,12 @@ module Sourced
       klass = child::Started
       own = payload.to_h.slice(*child.partition_keys)
       paths = child.__start_paths
-      started = klass.new(payload: with_partition_keys(klass, {
-        **own, input: payload.to_h.except(*child.partition_keys), parent_state: spec.invoke? ? spec.node.path : nil,
-        trigger: 'start', source: INITIAL.to_s, target: paths.first, exited: [], entered: paths
-      }))
+      started = klass.new(
+        payload: with_partition_keys(klass, {
+          **own, input: payload.to_h.except(*child.partition_keys), parent_state: spec.invoke? ? spec.node.path : nil
+        }),
+        metadata: Transitional.metadata(trigger: 'start', source: INITIAL.to_s, target: paths.first, exited: [], entered: paths)
+      )
       if spec.invoke? && (known = @runtime.children(child).find { |ref| ref.keys == child_keys(child, started) })
         raise StartError,
               "#{self.class}: #{spec.node.path} starts #{child} #{known.keys}, already started by #{known.at || 'a handler'}: " \

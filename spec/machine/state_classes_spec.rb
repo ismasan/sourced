@@ -91,7 +91,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
     end
 
     it "take the owner's partition keys, and are their own handles" do
-      expect(payment::Authorizing.payload_attribute_names).to contain_exactly(:order_id, :trigger, :source, :target, :exited, :entered)
+      expect(payment::Authorizing.payload_attribute_names).to contain_exactly(:order_id)
       expect(payment::Authorizing).to have_attributes(state: payment::Authorizing, machine: payment, state_name: :authorizing)
       expect(payment::Authorizing).to be < Sourced::Machine::State
       expect(Sourced::Machine.handle?(payment::Authorizing)).to be(true)
@@ -112,7 +112,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
 
       expect(events.map(&:class)).to eq([payment::Authorizing])
       expect(payment::Authorizing === events.last).to be(true)
-      expect(events.last.payload.target).to eq('placed.payment.authorizing')
+      expect(events.last.transition.target).to eq('placed.payment.authorizing')
       expect(instance.machine.value)
         .to eq(order::Placed => { payment: payment::Authorizing, review: :initial })
     end
@@ -133,7 +133,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
       events = instance.decide(leg::Finish.new(payload: { order_id: 'o1' }))
 
       expect(events.map(&:class)).to eq([leg::Done, leg::Done])
-      expect(events.map { |evt| evt.payload.target }).to eq(%w[opened.left.done opened.right.done])
+      expect(events.map { |evt| evt.transition.target }).to eq(%w[opened.left.done opened.right.done])
       expect(instance.machine.value).to eq(split::Opened => { left: leg::Done, right: leg::Done })
     end
   end

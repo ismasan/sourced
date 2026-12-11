@@ -247,7 +247,7 @@ RSpec.describe 'Sourced::Machine compound states' do
   # A fresh instance of +machine+ that has decided +commands+, in order.
   def decided(*commands, machine: M::OrderMachine) = machine.new(order_id: 'o1').tap { |m| commands.each { |cmd| m.decide(cmd) } }
 
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
 
   # Expected transitions, as [trigger, { from:, to:, … }] pairs.
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, order_id: 'o1') })
@@ -567,10 +567,7 @@ RSpec.describe 'Sourced::Machine compound states' do
 
       expect(summary(events)).to eq(
         moves(M::InvokingMachine, ['machine_compound_test.place_order', { from: 'initial', to: 'placed' }]) +
-        summary([M::ThingMachine::Started.new(payload: {
-          order_id: 'o1', thing_id: 't9', input: {}, parent_state: 'placed',
-          trigger: 'start', source: 'initial', target: 'begun', exited: [], entered: %w[begun]
-        })])
+        summary([started(M::ThingMachine, to: 'begun', order_id: 'o1', thing_id: 't9', input: {}, parent_state: 'placed')])
       )
     end
   end

@@ -917,13 +917,17 @@ order.machine.value
 # => { OrderMachine::Placed => { payment: OrderMachine::Paying, shipping: :initial } }
 ```
 
-**States are event classes.** `State(:paying)` generates a `Sourced::Machine::State` subclass and returns it: it's the handle the chart places and transitions target, and the event appended whenever the machine moves there. Its type is `<prefix>.runtime.<name>`, where the prefix comes from the machine's `group_id` (its class name, lowercase and dot-separated, unless `consumer_group 'orders'` fixes it), so declare `partition_by` and `consumer_group` before any state. The constant is yours to name and rename; the state's name is what's stored. Placing a Symbol (`state :outline`, `final :done`) declares the state and sets its constant (`Outline`). A state event carries the partition keys and where the machine went:
+**States are event classes.** `State(:paying)` generates a `Sourced::Machine::State` subclass and returns it: it's the handle the chart places and transitions target, and the event appended whenever the machine moves there. Its type is `<prefix>.runtime.<name>`, where the prefix comes from the machine's `group_id` (its class name, lowercase and dot-separated, unless `consumer_group 'orders'` fixes it), so declare `partition_by` and `consumer_group` before any state. The constant is yours to name and rename; the state's name is what's stored. Placing a Symbol (`state :outline`, `final :done`) declares the state and sets its constant (`Outline`). A state event's payload is the partition keys. Where the machine went is its `transition`, kept in the event's local metadata (`metadata[:__local][:transition]`, typed, and never copied onto messages correlated from it):
 
 ```ruby
 # order_machine.runtime.paying
-{ order_id: 'o1', trigger: 'orders.start_payment', source: 'placed.payment.initial',
-  target: 'placed.payment.paying', exited: [], entered: ['placed.payment.paying'] }
+evt.payload.to_h  # => { order_id: 'o1' }
+evt.transition    # => #<Sourced::Machine::Transition [valid] trigger:"orders.start_payment"
+                  #      source:"placed.payment.initial" target:"placed.payment.paying"
+                  #      exited:[] entered:["placed.payment.paying"]>
 ```
+
+A state event can't be built without its transition (`Machine::MissingTransitionError`): machines build them as they move, and specs position a machine with GWT `.at`.
 
 `trigger` is the command or event type that moved the machine, or `'always'`, `'done'`, `'on_final'`, `'start'`, `'stop'`, `'children_done <child class name>'`. `source` and `target` are paths: state and region names joined with dots from the root, a compound state's sub-states directly under it (`working.progressed`). `exited` (innermost first) and `entered` (outermost first) are every state the move left and entered. Loading a machine replays these paths; transition rules aren't re-run.
 
@@ -1024,7 +1028,7 @@ class OrderListing < Sourced::Projector::StateStored
 
   OrderMachine.transition_classes.each do |klass|
     evolve(klass) do |order, evt|
-      order[:machine] = (order.fetch(:machine, []) - evt.payload.exited) | evt.payload.entered
+      order[:machine] = (order.fetch(:machine, []) - evt.transition.exited) | evt.transition.entered
     end
   end
 end

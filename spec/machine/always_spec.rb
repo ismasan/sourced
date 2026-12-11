@@ -138,7 +138,7 @@ RSpec.describe 'Sourced::Machine always' do
 
   def msg(klass, **attrs) = klass.new(payload: { trip_id: 't1', **attrs })
   def decided(machine, *commands) = machine.new(trip_id: 't1').tap { |m| commands.each { |cmd| m.decide(cmd) } }
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, trip_id: 't1') })
   def bookings(*statuses) = statuses.map { |status| msg(MA::AddBooking, status:) }
 
@@ -224,7 +224,7 @@ RSpec.describe 'Sourced::Machine always' do
       instance = decided(MA::ShipmentMachine, msg(MA::OpenTrip), *bookings('confirmed'), msg(MA::ShipB))
       events = instance.decide(msg(MA::ShipA))
 
-      expect(events.map { |e| e.payload.trigger }).to eq(['machine_always_test.ship_a', 'always', 'done'])
+      expect(events.map { |e| e.transition.trigger }).to eq(['machine_always_test.ship_a', 'always', 'done'])
       expect(instance.machine.value).to eq(MA::ShipmentMachine::Delivered)
     end
 

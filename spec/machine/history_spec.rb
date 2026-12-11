@@ -101,7 +101,7 @@ RSpec.describe 'Sourced::Machine history' do
 
   def msg(klass, **attrs) = klass.new(payload: { doc_id: 'd1', **attrs })
   def decided(machine, *commands) = machine.new(doc_id: 'd1').tap { |m| commands.each { |cmd| m.decide(cmd) } }
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, doc_id: 'd1') })
   def cmds(*classes) = classes.map { |klass| msg(klass) }
 
@@ -126,15 +126,15 @@ RSpec.describe 'Sourced::Machine history' do
 
     it 'enters by default entry where a region has no history' do
       events = decided(doc, *cmds(MH::Start, MH::Layout, MH::Block)).decide(msg(MH::Unblock))
-      expect(events.last.payload.entered).to eq(%w[editing editing.layout.laid_out])
+      expect(events.last.transition.entered).to eq(%w[editing editing.layout.laid_out])
 
       events = decided(doc, *cmds(MH::Start, MH::Block)).decide(msg(MH::Unblock))
-      expect(events.last.payload.entered).to eq(%w[editing])
+      expect(events.last.transition.entered).to eq(%w[editing])
     end
 
     it 'forgets a region left at its initial position' do
       instance = decided(doc, *edited, msg(MH::Restart), msg(MH::Block))
-      expect(instance.decide(msg(MH::Unblock)).last.payload.entered).to eq(%w[editing])
+      expect(instance.decide(msg(MH::Unblock)).last.transition.entered).to eq(%w[editing])
     end
 
     it 'runs entry actions for the restored states' do
@@ -147,7 +147,7 @@ RSpec.describe 'Sourced::Machine history' do
     it 'restores the whole configuration below the state' do
       events = decided(doc, *edited).decide(msg(MH::UnblockDeep))
 
-      expect(events.last.payload.entered).to eq(
+      expect(events.last.transition.entered).to eq(
         %w[editing editing.text.drafted editing.text.drafted.review.reviewing editing.layout.laid_out]
       )
     end
@@ -172,25 +172,25 @@ RSpec.describe 'Sourced::Machine history' do
     stored = edited.flat_map { |cmd| live.decide(cmd) }
 
     replayed = doc.new(doc_id: 'd1').tap { |m| m.evolve(stored) }
-    expect(replayed.decide(msg(MH::UnblockDeep)).last.payload.entered)
+    expect(replayed.decide(msg(MH::UnblockDeep)).last.transition.entered)
       .to eq(%w[editing editing.text.drafted editing.text.drafted.review.reviewing editing.layout.laid_out])
   end
 
   it 'targets history from unions with to, from always, and from on' do
     resumed = decided(doc, *edited).decide(msg(MH::Resume, to: 'editing'))
-    expect(resumed.last.payload.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
+    expect(resumed.last.transition.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
     expect(decided(doc, *edited).decide(msg(MH::Resume, to: 'archive')).last.class).to eq(doc::Archived)
 
     bounced = decided(doc, *edited).decide(msg(MH::Bounce))
-    expect(bounced.map { |e| [e.payload.trigger, e.payload.target] }).to eq([
+    expect(bounced.map { |e| [e.transition.trigger, e.transition.target] }).to eq([
       ['machine_history_test.bounce', 'bouncing'], %w[always editing]
     ])
-    expect(bounced.last.payload.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
+    expect(bounced.last.transition.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
 
     instance = decided(doc, *edited)
     unblocked = msg(MH::Unblocked)
     instance.evolve([unblocked])
-    expect(instance.__decide_on(unblocked).last.payload.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
+    expect(instance.__decide_on(unblocked).last.transition.entered).to eq(%w[editing editing.text.drafted editing.layout.laid_out])
   end
 
   it "restores a compound state's machine where it was" do
@@ -198,7 +198,7 @@ RSpec.describe 'Sourced::Machine history' do
     instance = decided(project, *cmds(MH::Start, project::WorkingMachine::Review, MH::Pause))
     events = instance.decide(msg(MH::Continue))
 
-    expect(events.last.payload.entered).to eq(%w[working working.reviewing])
+    expect(events.last.transition.entered).to eq(%w[working working.reviewing])
     expect(instance.machine.value).to eq(project::WorkingMachine::State => project::WorkingMachine::Reviewing)
   end
 
