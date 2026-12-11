@@ -35,21 +35,28 @@ module Sourced
 
       # Declare a state: a handle naming a position in this machine's
       # chart, and the event recording a transition to it, of type
-      # +<type_prefix>.runtime.<name>+. Place it with {.state}, {.final}
-      # or {.started}.
+      # +<type_prefix>.<name>+. Place it with {.state}, {.final}
+      # or {.started}. Its payload is the partition keys, then what the
+      # block declares, as an event's:
       #
-      #   Placed = State(:placed)
+      #   Placed = State(:placed) do
+      #     attribute :amount, Integer
+      #   end
       #
       # Declare +partition_by+ and +consumer_group+ first: the class takes the
       # partition keys, and its type the prefix.
       #
       # @param name [Symbol]
       # @return [Class<State>] the same handle for the same name
-      def State(name)
+      def State(name, &block)
         name = name.to_sym
         raise DefinitionError, "#{self}: a state can't be named #{INITIAL.inspect}" if name == INITIAL
         if name.to_s.include?('.')
           raise DefinitionError, "#{self}: state names can't contain dots, got #{name.inspect}"
+        end
+
+        if block && declared_states.key?(name)
+          raise DefinitionError, "#{self}: state #{name.inspect} is already declared, so its payload can't be"
         end
 
         declared_states[name] ||= begin
@@ -57,7 +64,7 @@ module Sourced
             raise DefinitionError, "#{self}: state #{name.inspect} declared after the machine was validated"
           end
 
-          State.__generate(__state_type(name), machine: self, state_name: name)
+          State.__generate(__state_type(name), machine: self, state_name: name, &block)
         end
       end
 

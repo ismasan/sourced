@@ -282,7 +282,7 @@ RSpec.describe 'Sourced::Machine compound states' do
     end
 
     it "appends the part's states as the owner's" do
-      expect(thing::Progressed.type).to eq('machine_compound_test.order_machine.runtime.thing.progressed')
+      expect(thing::Progressed.type).to eq('machine_compound_test.order_machine.thing.progressed')
       expect(M::OrderMachine.transition_classes).to include(thing::Begun, thing::Progressed, thing::Completed)
     end
   end

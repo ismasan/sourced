@@ -374,7 +374,7 @@ RSpec.describe 'Sourced::Machine always' do
     it "has commands produce the states their targets' always can reach" do
       nodes = Sourced::Topology.build([MA::GroupTripMachine])
       review = nodes.find { |n| n.type == 'command' && n.id == MA::Review.type }
-      types = %i[reviewing cancelled refused confirmed awaiting_suppliers].map { |name| "machine_always_test.group_trip_machine.runtime.#{name}" }
+      types = %i[reviewing cancelled refused confirmed awaiting_suppliers].map { |name| "machine_always_test.group_trip_machine.#{name}" }
 
       expect(review.produces).to contain_exactly(*types)
     end
@@ -384,8 +384,8 @@ RSpec.describe 'Sourced::Machine always' do
       join = nodes.find { |n| n.type == 'automation' && n.name == 'done(shipping)' }
       ship_a = nodes.find { |n| n.type == 'command' && n.id == MA::ShipA.type }
 
-      expect(join.produces).to eq(%w[delivered partial].map { |name| "machine_always_test.shipment_machine.runtime.#{name}" })
-      expect(ship_a.produces).to contain_exactly(*%w[a_checking a_shipped].map { |name| "machine_always_test.shipment_machine.runtime.#{name}" })
+      expect(join.produces).to eq(%w[delivered partial].map { |name| "machine_always_test.shipment_machine.#{name}" })
+      expect(ship_a.produces).to contain_exactly(*%w[a_checking a_shipped].map { |name| "machine_always_test.shipment_machine.#{name}" })
     end
   end
 end

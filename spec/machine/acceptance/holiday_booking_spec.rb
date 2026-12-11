@@ -241,7 +241,7 @@ module MachineAcceptanceHoliday
       held = trip.decide(msg(HoldSeats))
 
       expect(held.map(&:class).uniq).to eq([FlightLeg::SeatsHeld])
-      expect(held.map(&:type).uniq).to eq(['machine_acceptance_holiday.tour_booking.runtime.flight_leg.seats_held'])
+      expect(held.map(&:type).uniq).to eq(['machine_acceptance_holiday.tour_booking.flight_leg.seats_held'])
       expect(held).to all(satisfy { |evt| FlightLeg::SeatsHeld === evt })
       expect(held.map { |e| e.transition.target }).to eq(%w[reserving.outbound.seats_held reserving.return.seats_held])
 

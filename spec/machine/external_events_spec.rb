@@ -222,7 +222,7 @@ RSpec.describe 'Sourced::Machine external events' do
       placed = history_of(MX::CheckoutMachine, msg(MX::PlaceOrder))
       failed = appended(MX::CheckoutMachine, placed, msg(MX::PaymentFailed))
       expect(failed.map(&:class)).to eq([MX::CheckoutMachine::PaymentMachine::Authorizing])
-      expect(failed.first.type).to eq('machine_external_events_test.checkout_machine.runtime.payment.authorizing')
+      expect(failed.first.type).to eq('machine_external_events_test.checkout_machine.payment.authorizing')
       expect(failed.first.payload.order_id).to eq('o1')
 
       captured = appended(MX::CheckoutMachine, placed + failed, msg(MX::PaymentCaptured, amount: '1'))
@@ -300,10 +300,10 @@ RSpec.describe 'Sourced::Machine external events' do
       on = nodes.find { |n| n.type == 'automation' && n.name == 'on(receiving.packing.packing, Packed)' }
       expect(on).to have_attributes(
         consumes: ['machine_external_events_test.packed'],
-        produces: ['machine_external_events_test.warehouse_machine.runtime.packed']
+        produces: ['machine_external_events_test.warehouse_machine.packed']
       )
       expect(nodes.find { |n| n.type == 'automation' && n.name == 'on(initial, PaymentCaptured)' })
-        .to have_attributes(produces: ['machine_external_events_test.warehouse_machine.runtime.receiving'])
+        .to have_attributes(produces: ['machine_external_events_test.warehouse_machine.receiving'])
       expect(nodes.find { |n| n.type == 'event' && n.id == 'machine_external_events_test.packed' }).not_to be_nil
     end
   end

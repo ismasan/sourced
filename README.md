@@ -818,7 +818,7 @@ This diagram was generated from the code below:
 class OrderMachine < Sourced::Machine
   partition_by :order_id # before any state: their classes take the keys
 
-  Placed    = State(:placed) # OrderMachine::Placed, type 'order_machine.runtime.placed'
+  Placed    = State(:placed) # OrderMachine::Placed, type 'order_machine.placed'
   Paying    = State(:paying)
   Rejected  = State(:rejected)
   Paid      = State(:paid)
@@ -917,10 +917,28 @@ order.machine.value
 # => { OrderMachine::Placed => { payment: OrderMachine::Paying, shipping: :initial } }
 ```
 
-**States are event classes.** `State(:paying)` generates a `Sourced::Machine::State` subclass and returns it: it's the handle the chart places and transitions target, and the event appended whenever the machine moves there. Its type is `<prefix>.runtime.<name>`, where the prefix comes from the machine's `group_id` (its class name, lowercase and dot-separated, unless `consumer_group 'orders'` fixes it), so declare `partition_by` and `consumer_group` before any state. The constant is yours to name and rename; the state's name is what's stored. Placing a Symbol (`state :outline`, `final :done`) declares the state and sets its constant (`Outline`). A state event's payload is the partition keys. Where the machine went is its `transition`, kept in the event's local metadata (`metadata[:__local][:transition]`, typed, and never copied onto messages correlated from it):
+**States are event classes.** `State(:paying)` generates a `Sourced::Machine::State` subclass and returns it: it's the handle the chart places and transitions target, and the event appended whenever the machine moves there. Its type is `<prefix>.<name>`, the same namespace as the machine's `Command(:name)`s and `Event(:name)`s (`validate!` raises `Sourced::Machine::DefinitionError` when a state's type is another message's), where the prefix comes from the machine's `group_id` (its class name, lowercase and dot-separated, unless `consumer_group 'orders'` fixes it), so declare `partition_by` and `consumer_group` before any state. The constant is yours to name and rename; the state's name is what's stored. Placing a Symbol (`state :outline`, `final :done`) declares the state and sets its constant (`Outline`). A state event's payload is the partition keys, then whatever its block declares, as an event's:
 
 ```ruby
-# order_machine.runtime.paying
+Placed = State(:placed) do
+  attribute :amount, Integer
+end
+
+initial do
+  command PlaceOrder => Placed do |_order, cmd|
+    to Placed, amount: cmd.payload.total   # the state's payload; its keys are filled in
+  end
+end
+
+evolve(Placed) { |order, evt| order[:amount] = evt.payload.amount }
+```
+
+Only a handler's block can give a state data: wherever the machine moves without one (a blockless handler, `always`, `done`, `on_final`, a `start`'s `on_done`, `stopped`), the state is built from the partition keys, so `validate!` raises `Sourced::Machine::DefinitionError` for a target with required attributes beyond them. GWT `.at(Placed, amount: 10)` positions a machine with the state's payload.
+
+Where the machine went is its `transition`, kept in the event's local metadata (`metadata[:__local][:transition]`, typed, and never copied onto messages correlated from it):
+
+```ruby
+# order_machine.paying
 evt.payload.to_h  # => { order_id: 'o1' }
 evt.transition    # => #<Sourced::Machine::Transition [valid] trigger:"orders.start_payment"
                   #      source:"placed.payment.initial" target:"placed.payment.paying"
@@ -940,7 +958,7 @@ Command forms:
 | `command Cmd => A | nil do … end` | required | to `A` if the block calls `to(A)`, else stays put |
 | `command Cmd do … end` | required | data only: same as `=> nil` |
 
-Targets can be unions (`A | B | nil`, `nil` last) or Arrays (`[:a, :b, nil]`). `to` picks the target; `event` only appends data events, and raises for a state class. A handler moves the machine at most once, to a declared target, or raises `Sourced::Machine::TransitionError`. Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, else `Sourced::Machine::InvalidEventError`: one declaring only some would be read into every partition sharing them. Dispatched messages aren't checked, since they're for other reactors' partitions.
+Targets can be unions (`A | B | nil`, `nil` last) or Arrays (`[:a, :b, nil]`). `to` picks the target, and takes the state's payload (`to Placed, amount: 10`); `event` only appends data events, and raises for a state class. A handler moves the machine at most once, to a declared target, or raises `Sourced::Machine::TransitionError`. Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, else `Sourced::Machine::InvalidEventError`: one declaring only some would be read into every partition sharing them. Dispatched messages aren't checked, since they're for other reactors' partitions.
 
 How it runs:
 
@@ -1138,7 +1156,7 @@ class OrderMachine < Sourced::Machine
 end
 ```
 
-`stopped` generates three messages, under `<prefix>.runtime.child`: `Started` (appended by the parent's `start`, entering the child's `started` state; `start`'s attributes beyond the child's keys are its `input`), `Finished` (appended when the child reaches a root final), and the `Stop` command, accepted from any started, non-final position. The constants `Started`, `Finished` and `Stop` are reserved for them. `stopped` places a root final, taking a block as `final` does (`stopped Dropped do entry(Notify) { … } end`); without one, it marks the root final already placed under that handle, or places a bare one. The parent evolves only its children's `Started` and `Finished`: `machine.children(LineItemMachine)` returns `ChildRef`s (`keys`, `state`, `final?`), and `machine.children` all of them, by machine.
+`stopped` generates three messages, typed under the child's prefix and a `machine` segment (`<prefix>.machine.started`, `.machine.finished`, `.machine.stop`), so they never share a type with the child's own states: `Started` (appended by the parent's `start`, entering the child's `started` state; `start`'s attributes beyond the child's keys are its `input`), `Finished` (appended when the child reaches a root final), and the `Stop` command, accepted from any started, non-final position. The constants `Started`, `Finished` and `Stop` are reserved for them. `stopped` places a root final, taking a block as `final` does (`stopped Dropped do entry(Notify) { … } end`); without one, it marks the root final already placed under that handle, or places a bare one. The parent evolves only its children's `Started` and `Finished`: `machine.children(LineItemMachine)` returns `ChildRef`s (`keys`, `state`, `final?`), and `machine.children` all of them, by machine.
 
 **Started by handlers.** A handler (`command`, `on` or `children_done`) declares the children it may start with `starts:`, a machine or a union of them built with `|` (`nil` last), and starts them with `start Child, **payload` in its block. Starts are counted after the block runs: too few, or starting a machine `starts:` doesn't name, raises `Sourced::Machine::StartError`.
 
@@ -1182,7 +1200,7 @@ class OrderMachine < Sourced::Machine
     Capture   = Command(:capture)           # order_machine.payment.capture, with :order_id
     CardAdded = Event(:card_added) { attribute :card, String }
 
-    Captured = State(:captured)             # order_machine.runtime.payment.captured
+    Captured = State(:captured)             # order_machine.payment.captured
     Expired  = State(:expired)
 
     evolve(CardAdded) { |order, evt| order.card = evt.payload.card } # the owner's context
@@ -1206,13 +1224,13 @@ class OrderMachine < Sourced::Machine
 end
 ```
 
-**A part is also its own compound state**, `Part::State`: a state class generated by `part_of`, typed `<owner prefix>.runtime.<part prefix>` with the owner's keys. `state Part` places it, its sub-states the part's states, entered at the part's `started` state:
+**A part is also its own compound state**, `Part::State`: a state class generated by `part_of`, typed `<owner prefix>.<part prefix>` with the owner's keys. `state Part` places it, its sub-states the part's states, entered at the part's `started` state:
 
 ```ruby
 class OrderMachine < Sourced::Machine
   # ...
   class Working < Sourced::Machine::Part
-    part_of OrderMachine                      # Working::State: order_machine.runtime.working
+    part_of OrderMachine                      # Working::State: order_machine.working
 
     Started    = State(:started)
     Progressed = State(:progressed)
@@ -1238,7 +1256,7 @@ The part class goes wherever a state does: handler targets (`=> Working`, `=> Wo
 
 Rules for parts:
 
-- **Messages and states**: `Command(:name)` / `Event(:name)` in a part are typed `<owner prefix>.<part prefix>.<name>` and declare the owner's partition keys first; its states are typed `<owner prefix>.runtime.<part prefix>.<name>`. The part prefix defaults to the class name relative to the owner, underscored, without a trailing `Machine` (`OrderMachine::PaymentMachine` → `payment`); `part_of OrderMachine, prefix: 'billing'` sets another. A part declared `part_of` another part belongs to that part's owner, its prefix nested under the enclosing part's. The owner appends a part's state classes as they are (`OrderMachine::PaymentMachine::Captured === evt`, `OrderMachine::Working::State === evt`). A part can be mounted any number of times in its owner's chart, sharing its classes (paths tell the placements apart), but each machine places a part's compound state once.
+- **Messages and states**: `Command(:name)` / `Event(:name)` in a part are typed `<owner prefix>.<part prefix>.<name>` and declare the owner's partition keys first; its states are typed the same way, `<owner prefix>.<part prefix>.<name>`. The part prefix defaults to the class name relative to the owner, underscored, without a trailing `Machine` (`OrderMachine::PaymentMachine` → `payment`); `part_of OrderMachine, prefix: 'billing'` sets another. A part declared `part_of` another part belongs to that part's owner, its prefix nested under the enclosing part's. The owner appends a part's state classes as they are (`OrderMachine::PaymentMachine::Captured === evt`, `OrderMachine::Working::State === evt`). A part can be mounted any number of times in its owner's chart, sharing its classes (paths tell the placements apart), but each machine places a part's compound state once.
 - **Context**: a part's `evolve(Event) { |context, evt| … }` blocks run on the owner's context, and its handlers receive it. An event is evolved by one block, across the owner and its parts. So an owner whose parts declare `evolve` blocks needs an inline projector context; one that evolves through a selector source (`evolve SomeSelector`) raises `Sourced::Machine::DefinitionError`.
 - **Escalation**: a part's targets are its own states. It reaches the owner through its root finals, which `on_final` maps onto the owner's states, in the deciding decision: the `on_final:` keyword for a region, `on_final Final => Target` in a compound state's block (one line per mapping, or one Hash). Unmapped finals leave the part there. When a decision both makes a region reach a mapped final and completes the owner's `done` join, `on_final` wins. (`done` is the state's own completion, and `start … on_done` a child finishing; `on_final` is an exit from the part.)
 - **Handlers run on the owner's instance**: `event`, `dispatch` and `machine` are the owner's. A part's states may have entry, exit and `after` actions, and may start children.

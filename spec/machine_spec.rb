@@ -256,11 +256,11 @@ RSpec.describe Sourced::Machine do
   end
 
   describe 'state classes' do
-    it 'are events typed under the runtime segment, with the partition keys as their payload' do
+    it 'are events typed under the machine prefix, with the partition keys as their payload' do
       expect(CartMachine::Open).to be < Sourced::Machine::State
-      expect(CartMachine::Open.type).to eq('machine_test.cart_machine.runtime.open')
+      expect(CartMachine::Open.type).to eq('machine_test.cart_machine.open')
       expect(CartMachine::Open.payload_attribute_names).to contain_exactly(:cart_id)
-      expect(Sourced::Message.registry['machine_test.cart_machine.runtime.open']).to equal(CartMachine::Open)
+      expect(Sourced::Message.registry['machine_test.cart_machine.open']).to equal(CartMachine::Open)
     end
 
     describe 'transitions' do
@@ -324,7 +324,7 @@ RSpec.describe Sourced::Machine do
         state :awaiting_payment
       end
       expect(m::AwaitingPayment).to equal(m.declared_states[:awaiting_payment])
-      expect(m::AwaitingPayment.type).to eq("#{m.type_prefix}.runtime.awaiting_payment")
+      expect(m::AwaitingPayment.type).to eq("#{m.type_prefix}.awaiting_payment")
     end
 
     it 'take the type prefix from consumer_group, so the class can be renamed' do
@@ -333,7 +333,7 @@ RSpec.describe Sourced::Machine do
         consumer_group 'renamed.carts'
         State(:open)
       end
-      expect(m.declared_states[:open].type).to eq('renamed.carts.runtime.open')
+      expect(m.declared_states[:open].type).to eq('renamed.carts.open')
     end
 
     it 'require partition_by and consumer_group before them' do
@@ -400,21 +400,21 @@ RSpec.describe Sourced::Machine do
     end
 
     it "reject a type another message already has" do
-      Sourced::Event.define('machine_test.taken.runtime.open') { reference :cart_id, String }
+      Sourced::Event.define('machine_test.taken.open') { reference :cart_id, String }
       expect do
         Class.new(Sourced::Machine) do
           partition_by :cart_id
           consumer_group 'machine_test.taken'
           State(:open)
         end
-      end.to raise_error(Sourced::Machine::DefinitionError, /"machine_test.taken.runtime.open" is already/)
+      end.to raise_error(Sourced::Machine::DefinitionError, /"machine_test.taken.open" is already/)
     end
 
     it 'are redefined by a machine with the same group_id, as when reloading code' do
       define = -> { Class.new(Sourced::Machine) { partition_by :cart_id; consumer_group 'machine_test.reloaded'; State(:open) } }
       first = define.().declared_states[:open]
       second = define.().declared_states[:open]
-      expect(Sourced::Message.registry['machine_test.reloaded.runtime.open']).to equal(second)
+      expect(Sourced::Message.registry['machine_test.reloaded.open']).to equal(second)
       expect(second).not_to equal(first)
     end
 
@@ -1360,7 +1360,7 @@ RSpec.describe Sourced::Machine do
 
       expect(types).to eq(%w[
         open_cart add_item checkout
-        cart_opened cart_machine.runtime.open item_added checked_out cart_machine.runtime.ordered
+        cart_opened cart_machine.open item_added checked_out cart_machine.ordered
         release_stock send_receipt
       ])
       snapshot = CartMachine.load(store:, cart_id: 'c1')

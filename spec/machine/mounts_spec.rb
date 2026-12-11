@@ -361,7 +361,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
 
     it "types the part's messages and states under the owner's prefix" do
       expect(pay::StartPayment.type).to eq('machine_mounts_test.mounted_order.payment.start_payment')
-      expect(authorizing.type).to eq('machine_mounts_test.mounted_order.runtime.payment.authorizing')
+      expect(authorizing.type).to eq('machine_mounts_test.mounted_order.payment.authorizing')
       expect(machine.transition_classes).to include(authorizing, pay::Captured, pay::Expired)
     end
   end

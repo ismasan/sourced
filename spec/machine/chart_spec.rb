@@ -291,7 +291,7 @@ module MachineChartTest
       it 'starts a child machine at its start state, with its Stop' do
         chart = LegMachine.to_h
         expect(chart).to include(initial: 'added', start: 'added',
-                                 stop: { event: 'machine_chart_test.leg_machine.runtime.child.stop', label: 'Stop', targets: ['dropped'] })
+                                 stop: { event: 'machine_chart_test.leg_machine.machine.stop', label: 'Stop', targets: ['dropped'] })
         expect(chart[:states].keys).to eq(%w[added confirmed dropped])
       end
 
@@ -373,7 +373,7 @@ module MachineChartTest
         expect(entered.transition).to have_attributes(trigger: t(:book), target: 'booked')
         expect(booked[:status]).to eq(
           active: true, visited: true,
-          entered_by: { id: entered.id, type: t('trip_machine.runtime.booked'), at: entered.created_at.utc.iso8601(6) }
+          entered_by: { id: entered.id, type: t('trip_machine.booked'), at: entered.created_at.utc.iso8601(6) }
         )
         expect(payment[:status]).to eq(active: true, current: 'booked.payment.awaiting_payment', done: false)
         expect(payment[:states]['initial'][:status]).to include(active: false, visited: true)

@@ -84,9 +84,9 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
   let(:payment) { order::PaymentMachine }
 
   describe "a part's states" do
-    it "are typed under the owner's runtime prefix and the part's" do
-      expect(payment::Authorizing.type).to eq('machine_state_classes_test.order_machine.runtime.payment.authorizing')
-      expect(order::ReviewMachine::Reviewed.type).to eq('machine_state_classes_test.order_machine.runtime.review.reviewed')
+    it "are typed under the owner's prefix and the part's" do
+      expect(payment::Authorizing.type).to eq('machine_state_classes_test.order_machine.payment.authorizing')
+      expect(order::ReviewMachine::Reviewed.type).to eq('machine_state_classes_test.order_machine.review.reviewed')
       expect(Sourced::Message.registry[payment::Authorizing.type]).to equal(payment::Authorizing)
     end
 
@@ -149,7 +149,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
       Sourced.handle!(order, payment::Capture.new(payload: { order_id: 'o1' }), store:)
 
       types = store.read_all(limit: 100).messages.map { |m| m.type.delete_prefix('machine_state_classes_test.order_machine.') }
-      expect(types).to include('runtime.payment.authorizing', 'runtime.payment.captured')
+      expect(types).to include('payment.authorizing', 'payment.captured')
       expect(order.load(store:, order_id: 'o1').value)
         .to eq(order::Placed => { payment: payment::Captured, review: :initial })
       expect(order.load(store:, order_id: 'o2').value).to eq(:initial)

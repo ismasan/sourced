@@ -183,8 +183,8 @@ RSpec.describe Sourced::Machine::Part do
   end
 
   describe 'states' do
-    it "are typed under the owner's runtime prefix, with the owner's keys" do
-      expect(pending::Queued.type).to eq('machine_parts_test.payroll.runtime.pending.queued')
+    it "are typed under the owner's prefix, with the owner's keys" do
+      expect(pending::Queued.type).to eq('machine_parts_test.payroll.pending.queued')
       expect(pending::Queued.payload_attribute_names.first(2)).to eq(%i[payroll_id run])
     end
 
@@ -377,10 +377,10 @@ RSpec.describe Sourced::Machine::Part do
       end
     end
 
-    it "is Part::State, typed under the owner's runtime prefix, with the owner's keys" do
+    it "is Part::State, typed under the owner's prefix, with the owner's keys" do
       expect(pending::State).to be < Sourced::Machine::State
       expect(pending.to_state_handle).to be(pending::State)
-      expect(pending::State.type).to eq('machine_parts_test.payroll.runtime.pending')
+      expect(pending::State.type).to eq('machine_parts_test.payroll.pending')
       expect(pending::State.payload_attribute_names.first(2)).to eq(%i[payroll_id run])
       expect(pending::State.state_name).to eq(:pending)
       expect(pending::State.machine).to be(pending)
@@ -391,7 +391,7 @@ RSpec.describe Sourced::Machine::Part do
     end
 
     it "is named after its prefix's last segment, nesting under an enclosing part's type" do
-      expect(payroll::OpenMachine::State.type).to eq('machine_parts_test.payroll.runtime.unsettled.open')
+      expect(payroll::OpenMachine::State.type).to eq('machine_parts_test.payroll.unsettled.open')
       expect(payroll::OpenMachine::State.state_name).to eq(:open)
       expect(payroll::AuditMachine::State.state_name).to eq(:trail)
     end
@@ -485,12 +485,12 @@ RSpec.describe Sourced::Machine::Part do
       clashing = stub_const('MachinePartsTest::ClashingOwner', Class.new(Sourced::Machine) { partition_by :payroll_id })
       clashing.State(:review)
       expect { compound_part(clashing, 'review') }
-        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.runtime.review" is already MachinePartsTest::ClashingOwner:review's/)
+        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.review" is already MachinePartsTest::ClashingOwner:review's/)
 
       audit = compound_part(clashing, 'audit')
       stub_const('MachinePartsTest::ClashingOwner::AuditPart', audit)
       expect { clashing.State(:audit) }
-        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.runtime.audit" is already MachinePartsTest::ClashingOwner::AuditPart::State's/)
+        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.audit" is already MachinePartsTest::ClashingOwner::AuditPart::State's/)
     end
 
     it 'raises when two parts placed by one machine have compound states of the same name' do
@@ -583,7 +583,7 @@ RSpec.describe Sourced::Machine::Part do
 
       expect(result.events.map(&:class)).to eq([pending::Accepted, pending::Approved, payroll::Done])
       expect(pending::Approved === result.events[1]).to be(true)
-      expect(result.events[1].type).to eq('machine_parts_test.payroll.runtime.pending.approved')
+      expect(result.events[1].type).to eq('machine_parts_test.payroll.pending.approved')
       expect(payroll.load(store:, **keys).value).to eq(payroll::Done)
     end
 

@@ -341,13 +341,13 @@ module MachineChildrenTest
       let(:keys) { { order_id: 'o1', line_id: 'l1' } }
 
       it 'are generated per machine, keyed by its partition keys' do
-        expect(LineItemMachine::Stop.type).to eq('machine_children_test.line_item_machine.runtime.child.stop')
+        expect(LineItemMachine::Stop.type).to eq('machine_children_test.line_item_machine.machine.stop')
         expect(LineItemMachine::Stop.payload_attribute_names).to eq(%i[order_id line_id])
         expect(LineItemMachine.handled_commands).to include(LineItemMachine::Stop)
 
-        expect(LineItemMachine::Started.type).to eq('machine_children_test.line_item_machine.runtime.child.started')
+        expect(LineItemMachine::Started.type).to eq('machine_children_test.line_item_machine.machine.started')
         expect(LineItemMachine::Started.payload_attribute_names).to include(:order_id, :line_id, :input, :parent_state)
-        expect(LineItemMachine::Finished.type).to eq('machine_children_test.line_item_machine.runtime.child.finished')
+        expect(LineItemMachine::Finished.type).to eq('machine_children_test.line_item_machine.machine.finished')
         expect(LineItemMachine::Finished.payload_attribute_names).to eq(%i[order_id line_id final])
       end
 
@@ -1158,7 +1158,7 @@ module MachineChildrenTest
         end
 
         states = child.declared_states.values_at(:started, :finished, :stop)
-        expect(states.map(&:type)).to eq(%w[started finished stop].map { |n| "#{child.type_prefix}.runtime.#{n}" })
+        expect(states.map(&:type)).to eq(%w[started finished stop].map { |n| "#{child.type_prefix}.#{n}" })
         expect([child::Started, child::Finished, child::Stop]).to all(satisfy { |klass| !(klass < Sourced::Machine::State) })
       end
 

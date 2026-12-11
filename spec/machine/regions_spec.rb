@@ -495,7 +495,7 @@ RSpec.describe 'Sourced::Machine regions' do
       expect(value).to eq(M::Completed)
       # The capture and the join, then Charging's exit, Captured's entry and Placed's exit.
       expect(types.last(6)).to eq(%w[
-                                    capture_payment order_machine.runtime.captured order_machine.runtime.completed void_payment send_receipt notify_order_closed
+                                    capture_payment order_machine.captured order_machine.completed void_payment send_receipt notify_order_closed
                                   ])
     end
   end

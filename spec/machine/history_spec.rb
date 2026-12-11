@@ -253,7 +253,7 @@ RSpec.describe 'Sourced::Machine history' do
     it "produces the state's class in Topology" do
       nodes = Sourced::Topology.build([doc])
       unblock = nodes.find { |n| n.type == 'command' && n.id == 'machine_history_test.unblock' }
-      expect(unblock.produces).to eq(['machine_history_test.doc_machine.runtime.editing'])
+      expect(unblock.produces).to eq(['machine_history_test.doc_machine.editing'])
     end
   end
 end
