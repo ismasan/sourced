@@ -41,8 +41,9 @@ module MachinePartsTest
       evolve(Accepted) { |context, evt| context[:log] << evt.payload.by }
 
       started Queued do
-        command Accept => Approved do |_context, cmd|
+        command Accept => Approved | Accepted do |_context, cmd|
           event Accepted, by: cmd.payload.by
+          event Approved
         end
         command Reject => Rejected
         region :check, Providers::CheckMachine
@@ -423,12 +424,12 @@ RSpec.describe Sourced::Machine::Part do
       skip = owner.Command(:skip)
       owner.initial do
         command go => review
-        command(choose => review | nil) { |_context, _cmd| to(review) }
-        command(skip => [other, nil]) { |_context, _cmd| to(other) }
+        command(choose => review | nil) { |_context, _cmd| event(review) }
+        command(skip => [other, nil]) { |_context, _cmd| event(other) }
       end
       owner.state(other) do
         on_final other::Done => review
-        command(choose => other | review) { |_context, _cmd| to(review) }
+        command(choose => other | review) { |_context, _cmd| event(review) }
       end
       owner.state(review) { on_final review::Done => :routing }
       owner.state(:routing) { always review }

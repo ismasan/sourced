@@ -37,15 +37,15 @@ module MachineExternalEventsTest
     state Placed do
       on PaymentCaptured => Paid
       on PaymentFailed => Retrying | Failed do |order, _evt|
-        to(order[:retries] < 3 ? Retrying : Failed)
+        event(order[:retries] < 3 ? Retrying : Failed)
       end
     end
 
     state Retrying do
       on PaymentCaptured => Paid
-      on PaymentFailed => Retrying | Failed do |order, evt|
+      on PaymentFailed => Retrying | Failed | Noted do |order, evt|
         event Noted, order_id: evt.payload.order_id
-        to(order[:retries] < 3 ? Retrying : Failed)
+        event(order[:retries] < 3 ? Retrying : Failed)
       end
     end
 
@@ -286,7 +286,7 @@ RSpec.describe 'Sourced::Machine external events' do
       on = MX::OrderMachine.to_h[:states]['placed'][:on]
       expect(on['machine_external_events_test.payment_captured']).to eq(
         kind: 'event', event: 'machine_external_events_test.payment_captured', label: 'PaymentCaptured',
-        targets: ['paid'], optional: false, auto: true, starts: [], starts_optional: false
+        targets: ['paid'], outputs: [], optional: false, auto: true, starts: [], starts_optional: false
       )
       expect(MX::OrderMachine.to_h[:states]['paid'][:on]['machine_external_events_test.ship']).to include(kind: 'command')
     end

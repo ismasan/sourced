@@ -69,8 +69,9 @@ module MachineRegionsTest
     evolve(ShippingNoted) { |order, evt| order.notes << evt.class }
 
     initial do
-      command PlaceOrder => Placed do |_order, cmd|
+      command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
         event OrderPlaced, total: cmd.payload.total
+        event Placed
       end
     end
 
@@ -80,21 +81,21 @@ module MachineRegionsTest
       command Pause => Paused
       command Restart => Placed                            # re-enters itself
       command Rush => Packed                               # below itself
-      command(Hold) { |_order, _cmd| event OrderHeld }
+      command(Hold => OrderHeld) { |_order, _cmd| event OrderHeld }
 
       region :payment do
         initial do
-          command StartPayment => Charging | Rejected do |order, cmd|
+          command StartPayment => Charging | Rejected | PaymentRejected | PaymentInfoAdded do |order, cmd|
             if order.total == '0'
               event PaymentRejected, reason: 'zero total'
-              to Rejected
+              event Rejected
             else
               event PaymentInfoAdded, card: cmd.payload.card
-              to Charging
+              event Charging
             end
           end
           command Expedite => Charging
-          command(Note) { |order, _cmd| event PaymentNoted, seen: order.notes.size.to_s }
+          command(Note => PaymentNoted) { |order, _cmd| event PaymentNoted, seen: order.notes.size.to_s }
         end
 
         state Charging do
@@ -114,18 +115,18 @@ module MachineRegionsTest
 
       region :shipping do
         initial do
-          command PackItem => Packed | nil do |order, cmd|
+          command PackItem => Packed | nil | ItemPacked do |order, cmd|
             event ItemPacked, sku: cmd.payload.sku
-            to Packed if order.packed.size.to_s == cmd.payload.count
+            event Packed if order.packed.size.to_s == cmd.payload.count
           end
           command Expedite => Packed
-          command(Note) { |order, _cmd| event ShippingNoted, seen: order.notes.size.to_s }
-          command(Abort) { |_order, _cmd| event ShippingAborted }
+          command(Note => ShippingNoted) { |order, _cmd| event ShippingNoted, seen: order.notes.size.to_s }
+          command(Abort => ShippingAborted) { |_order, _cmd| event ShippingAborted }
         end
 
         state Packed do
           command DispatchShipment => Dispatched
-          command(Hold) { |_order, _cmd| event ShippingHeld }  # deeper than Placed's Hold
+          command(Hold => ShippingHeld) { |_order, _cmd| event ShippingHeld }  # deeper than Placed's Hold
         end
 
         final Dispatched

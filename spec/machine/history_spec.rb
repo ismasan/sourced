@@ -55,7 +55,7 @@ module MachineHistoryTest
       command UnblockDeep => Editing.history(deep: true)
       command Restart => Editing
       command Resume => Editing.history | Archived do |_doc, cmd|
-        to(cmd.payload.to == 'archive' ? Archived : Editing.history)
+        event(cmd.payload.to == 'archive' ? Archived : Editing.history)
       end
       command Bounce => :bouncing
       on Unblocked => Editing.history

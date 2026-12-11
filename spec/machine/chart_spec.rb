@@ -80,10 +80,10 @@ module MachineChartTest
       entry(Remind) { |_s, _evt| dispatch Remind }
       after(60 => Remind)
       command(Remind) { nil }
-      command(Note) { |_s, _cmd| event Noted }
+      command(Note => Noted) { |_s, _cmd| event Noted }
       command AddLeg, starts: LegMachine
       command Quote => Quoted | Rejected | nil do |_s, _cmd|
-        to Quoted
+        event Quoted
       end
       children_done LegMachine => LegsDone
     end
@@ -128,13 +128,13 @@ module MachineChartTest
 
     state :opened do
       command AddLeg, starts: LegMachine
-      command(Quote => :quoted, starts: ChargeMachine | nil) { |_s, _cmd| nil }
-      on(Settled => :quoted, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1' }
+      command(Quote => :quoted, starts: ChargeMachine | nil) { |_s, _cmd| nil; event :quoted }
+      on(Settled => :quoted, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1'; event :quoted }
       command Cancel => :cancelled
     end
 
     state :quoted do
-      children_done(LegMachine => :done, starts: ChargeMachine) { |_s| start ChargeMachine, charge_id: 'c1' }
+      children_done(LegMachine => :done, starts: ChargeMachine) { |_s| start ChargeMachine, charge_id: 'c1'; event :done }
     end
 
     final :done
@@ -248,7 +248,7 @@ module MachineChartTest
       it 'describes states and their transitions' do
         expect(chart[:states]['initial']).to include(id: 'initial', key: 'initial', type: 'initial')
         expect(chart[:states]['initial'][:on]).to eq(
-          t(:open) => { kind: 'command', event: t(:open), label: 'Open', targets: ['opened'], optional: false, auto: true,
+          t(:open) => { kind: 'command', event: t(:open), label: 'Open', targets: ['opened'], outputs: [], optional: false, auto: true,
                         starts: [], starts_optional: false }
         )
 
@@ -256,10 +256,11 @@ module MachineChartTest
         expect(opened).to include(
           id: 'opened', key: 'opened', type: 'atomic', machine: 'MachineChartTest::TripMachine',
           entry: [{ dispatches: [t(:remind)], optional: false }], exit: [], after: [{ delay: 60, dispatches: [t(:remind)], optional: false }], on_done: nil, invoke: [], mounts: [], states: {}, status: nil,
-          children_done: [{ id: 'machine_chart_test.leg_machine', targets: ['legs_done'], starts: [], starts_optional: false }]
+          children_done: [{ id: 'machine_chart_test.leg_machine', targets: ['legs_done'], outputs: [], starts: [], starts_optional: false }]
         )
         expect(opened).not_to include(:message_type, :class)
-        expect(opened[:on][t(:note)]).to include(targets: [], optional: true, auto: false)
+        expect(opened[:on][t(:note)]).to include(targets: [], outputs: [Noted.type], optional: false, auto: false)
+        expect(opened[:on][t(:remind)]).to include(targets: [], outputs: [], optional: true, auto: false)
         expect(opened[:on][t(:quote)]).to include(targets: %w[quoted rejected], optional: true, auto: false)
         expect(chart[:states]['done'][:type]).to eq('final')
       end
@@ -336,7 +337,7 @@ module MachineChartTest
         expect(opened[:on][t(:quote)]).to include(targets: ['quoted'], starts: [charge], starts_optional: true)
         expect(opened[:on][t(:settled)]).to include(kind: 'event', targets: ['quoted'], starts: [leg], starts_optional: false)
         expect(opened[:on][t(:cancel)]).to include(starts: [], starts_optional: false)
-        expect(chart[:states]['quoted'][:children_done]).to eq([{ id: leg, targets: ['done'], starts: [charge], starts_optional: false }])
+        expect(chart[:states]['quoted'][:children_done]).to eq([{ id: leg, targets: ['done'], outputs: [], starts: [charge], starts_optional: false }])
         expect(chart[:states]['cancelled'][:stops]).to eq([leg])
         expect(opened[:stops]).to eq([])
         expect(chart[:children].map { |c| c.slice(:id, :kind, :stop_on) }).to contain_exactly(

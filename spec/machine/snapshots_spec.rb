@@ -71,8 +71,8 @@ module MachineSnapshotSpec
 
     evolve(Counted) { |tally, evt| tally[:amounts] << evt.payload.amount }
 
-    initial { command(Count => Counted) { |_tally, cmd| to Counted, amount: cmd.payload.amount } }
-    state(Counted) { command(Count => Counted) { |_tally, cmd| to Counted, amount: cmd.payload.amount } }
+    initial { command(Count => Counted) { |_tally, cmd| event Counted, amount: cmd.payload.amount } }
+    state(Counted) { command(Count => Counted) { |_tally, cmd| event Counted, amount: cmd.payload.amount } }
   end
 
   include MachineAcceptanceHoliday

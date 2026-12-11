@@ -122,7 +122,7 @@ module MachineAcceptanceHoliday
       nodes = Sourced::Topology.build([Booking])
       pay = nodes.find { |n| n.type == 'command' && n.id == Pay.type }
       expect(pay.produces).to include(Booking::BookingConfirmed.type)
-      expect(pay.produces).not_to include(PaymentCaptured.type, PaymentDeclined.type) # data events
+      expect(pay.produces).to include(PaymentCaptured.type, PaymentDeclined.type) # data events
     end
 
     describe 'on a store' do

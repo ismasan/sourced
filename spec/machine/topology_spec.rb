@@ -45,7 +45,7 @@ module MachineTopologyTest
       entry(Remind) { |_s, _evt| dispatch Remind }
       # Its commands are declared, whatever the block does.
       after('1h' => Cancel | nil) { |_s, _evt| nil }
-      command(Note) { |_s, _cmd| event Noted }
+      command(Note => Noted) { |_s, _cmd| event Noted }
       command AddLeg, starts: LegMachine
       command Book => Booked
       command Cancel => Cancelled
@@ -81,9 +81,9 @@ module MachineTopologyTest
       def command(name) = nodes.find { |n| n.type == 'command' && n.id == t(name) }
       def automation(name) = nodes.find { |n| n.type == 'automation' && n.name == name }
 
-      it "has commands produce their targets' state classes and started children, not data events" do
+      it "has commands produce their targets' state classes, data events and started children" do
         expect(command(:open).produces).to eq([trip(:opened)])
-        expect(command(:note).produces).to eq([])
+        expect(command(:note).produces).to eq([t(:noted)])
         expect(command(:add_leg).produces).to eq([t('leg_machine.machine.started')])
         expect(command(:cancel).produces).to eq([trip(:cancelled)])
         # Reaching a root final finishes the child, which its parent's joins consume.
@@ -147,11 +147,11 @@ module MachineTopologyTest
         machine.class_exec do
           state :opened do
             region :lines, lines
-            on(Settled => :settled, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1' }
-            command(Book => :settled, starts: LegMachine | nil) { |_s, _cmd| nil }
+            on(Settled => :settled, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1'; event :settled }
+            command(Book => :settled, starts: LegMachine | nil) { |_s, _cmd| nil; event :settled }
           end
           state :settled do
-            children_done(LegMachine => :done, starts: LegMachine) { |_s| start LegMachine, leg_id: 'l2' }
+            children_done(LegMachine => :done, starts: LegMachine) { |_s| start LegMachine, leg_id: 'l2'; event :done }
           end
           final :done
         end
@@ -197,7 +197,7 @@ module MachineTopologyTest
       it 'includes state classes and child events' do
         events = nodes.select { |n| n.type == 'event' }.map(&:id)
         expect(events).to include(trip(:opened), t('leg_machine.machine.started'), leg(:confirmed))
-        expect(events).not_to include(t(:noted)) # a data event TripMachine doesn't evolve
+        expect(events).to include(t(:noted)) # a data event its command declares
       end
     end
 

@@ -310,12 +310,15 @@ module Sourced
         handle
       end
 
+      # A handler's declaration, as a {Decider}'s: +Input => outputs+, its
+      # states and data events, +nil+ for "may append nothing"; no arrow is
+      # +Input => nil+.
       # @param what [String] the macro declaring it, for errors: +command+ or +on+
       def __command_definition(declaration, block, what: 'command', starts: nil)
-        declared, targets =
+        declared, members =
           case declaration
           in Hash if declaration.size == 1
-            [declaration.keys.first, __flatten_targets(declaration.values.first)]
+            [declaration.keys.first, __flatten_outputs(declaration.values.first)]
           in Hash
             raise DefinitionError, "#{self}: invalid #{what} declaration #{declaration.inspect}"
           else
@@ -323,22 +326,40 @@ module Sourced
           end
         command_class = declared.to_message_class
         starts = __starts(starts, block, "#{what} #{command_class}")
-        if block.nil? && (targets.size > 1 || (targets == [nil] && starts.empty?))
+        targets, outputs = __split_outputs(members)
+        if block.nil? && (outputs.any? || targets.size > 1 || (targets == [nil] && starts.empty?))
           raise DefinitionError,
-                "#{self}: #{command_class} => #{targets.map { |t| t || 'nil' }.join(' | ')} " \
-                'needs a block to choose where to go'
+                "#{self}: #{command_class} => #{members.map { |t| t || 'nil' }.join(' | ')} " \
+                'needs a block to choose what to append'
         end
 
-        CommandDef.new(command_class:, targets: targets.uniq, block:, starts:)
+        CommandDef.new(command_class:, targets:, outputs:, block:, starts:)
       end
 
-      # @return [Array<State, nil>]
-      def __flatten_targets(target)
-        case target
+      # States (and +nil+) apart from data events.
+      # @return [Array(Array<State, History, nil>, Array<Class>)]
+      def __split_outputs(members)
+        outputs, targets = members.uniq.partition { |member| Class === member && !Machine.handle?(member) }
+        [targets, outputs]
+      end
+
+      # What a handler's arrow lists: states (by handle, part, Symbol or
+      # {History}), data events, and +nil+.
+      # @return [Array<State, History, Class, nil>]
+      def __flatten_outputs(declared)
+        case declared
         in nil then [nil]
-        in Targets then target.members.map { |member| member && __target(member) }
-        in Array then target.flat_map { |member| __flatten_targets(member) }
-        else [__target(target)]
+        in Targets then declared.members.flat_map { |member| __flatten_outputs(member) }
+        in Array then declared.flat_map { |member| __flatten_outputs(member) }
+        in Plumb::ValueClass if declared.children == [nil] then [nil]
+        in Plumb::Or then declared.children.flat_map { |member| __flatten_outputs(member) }
+        in Class if Machine.handle?(declared) then [__target(declared)]
+        in Class if declared < ChildEvent
+          raise DefinitionError, "#{self}: #{declared} is a child machine's event: start children with starts:"
+        in Class if declared < Sourced::Event then [declared]
+        in Class if declared < Sourced::Message
+          raise DefinitionError, "#{self}: a handler appends events, got #{declared}"
+        else [__target(declared)]
         end
       end
 

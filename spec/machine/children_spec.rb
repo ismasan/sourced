@@ -44,6 +44,7 @@ module MachineChildrenTest
   # Declared starts
   StartLines = command(:start_lines, ORDER, :line_ids)
   LineRequested = event(:line_requested, LINE, :sku)
+  LinesTallied = event(:lines_tallied, ORDER, :picked)
 
   LineState = Struct.new(:sku, :currency)
 
@@ -93,17 +94,19 @@ module MachineChildrenTest
     Cancelled = State(:cancelled)
 
     initial do
-      command PlaceOrder => Placed do |_order, cmd|
+      command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
         event OrderPlaced, cmd.payload.to_h
+        event Placed
       end
     end
 
     state Placed do
       command AddLine, starts: LineItemMachine
 
-      children_done LineItemMachine => LinesDone | LinesPartiallyFailed do |_order|
-        all_picked = machine.children(LineItemMachine).all? { |line| line.state == LineItemMachine::Picked }
-        to(all_picked ? LinesDone : LinesPartiallyFailed)
+      children_done LineItemMachine => LinesDone | LinesPartiallyFailed | LinesTallied do |_order|
+        picked = machine.children(LineItemMachine).count { |line| line.state == LineItemMachine::Picked }
+        event LinesTallied, picked: picked.to_s
+        event(picked == machine.children(LineItemMachine).size ? LinesDone : LinesPartiallyFailed)
       end
 
       command CancelOrder => Cancelled
@@ -153,8 +156,9 @@ module MachineChildrenTest
     evolve(OrderPlaced) { |order, evt| order.amount = evt.payload.total }
 
     initial do
-      command PlaceOrder => Placed do |_order, cmd|
+      command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
         event OrderPlaced, cmd.payload.to_h
+        event Placed
       end
     end
 
@@ -253,8 +257,9 @@ module MachineChildrenTest
     end
 
     initial do
-      command PlaceOrder => Placed do |_order, cmd|
+      command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
         event OrderPlaced, cmd.payload.to_h
+        event Placed
       end
     end
 
@@ -415,13 +420,14 @@ module MachineChildrenTest
                  entered: ['lines_done'])
         expect(log.grep(LineItemMachine::Finished).map { |m| [m.payload.line_id, m.payload.final] })
           .to contain_exactly(%w[l1 picked], %w[l2 picked])
+        expect(log.grep(LinesTallied).map { |m| m.payload.picked }).to eq(['2'])
       end
 
       it "hands a join completed by a child's finish to after_sync" do
         place_and_add_lines
         run(router, line(StockReserved, 'l1'), line(StockReserved, 'l2'), line(PickLine, 'l1'), line(PickLine, 'l2'))
 
-        expect(SYNCED).to include([LineItemMachine::Finished, [OrderMachine::LinesDone]])
+        expect(SYNCED).to include([LineItemMachine::Finished, [LinesTallied, OrderMachine::LinesDone]])
         expect(SYNCED).to include([AddLine, [LineItemMachine::Started]])
       end
 
@@ -807,6 +813,7 @@ module MachineChildrenTest
           initial do
             command(StartLines => :placed, starts:) do |_order, cmd|
               cmd.payload.line_ids.split(',').each { |id| start LineItemMachine, line_id: id, sku: id }
+              event :placed
             end
           end
           final :placed
@@ -937,7 +944,7 @@ module MachineChildrenTest
           parent = machine do
             initial do
               command ShipParcel, starts: ParcelMachine
-              children_done(ParcelMachine => :shipped, starts: LineItemMachine) { |_order| start LineItemMachine, line_id: 'returns' }
+              children_done(ParcelMachine => :shipped, starts: LineItemMachine) { |_order| start LineItemMachine, line_id: 'returns'; event :shipped }
             end
             final :shipped
           end

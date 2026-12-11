@@ -38,8 +38,9 @@ module MachineMountsTest
       evolve(added) { |order, evt| order.card = evt.payload.card }
 
       initial do
-        command start => :authorizing do |_order, cmd|
+        command start => [:authorizing, added] do |_order, cmd|
           event added, card: cmd.payload.card
+          event :authorizing
         end
       end
 
@@ -80,8 +81,9 @@ module MachineMountsTest
       evolve(PaymentInfoAdded) { |order, evt| order.card = evt.payload.card }
 
       initial do
-        command StartPayment => Authorizing do |_order, cmd|
+        command StartPayment => Authorizing | PaymentInfoAdded do |_order, cmd|
           event PaymentInfoAdded, card: cmd.payload.card
+          event Authorizing
         end
       end
 
@@ -130,8 +132,9 @@ module MachineMountsTest
       command CancelOrder => Cancelled
       region :payment do
         initial do
-          command StartPayment => Authorizing do |_order, cmd|
+          command StartPayment => Authorizing | PaymentInfoAdded do |_order, cmd|
             event PaymentInfoAdded, card: cmd.payload.card
+            event Authorizing
           end
         end
 
@@ -497,7 +500,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
 
       expect(commands.map(&:name)).to include(pay::StartPayment.name, pay::Capture.name)
       expect(commands.find { |n| n.name == pay::StartPayment.name }.produces)
-        .to contain_exactly(pay::Authorizing.type)
+        .to contain_exactly(pay::Authorizing.type, pay::PaymentInfoAdded.type)
       expect(automations).to include('actions(placed.payment.authorizing)')
     end
   end

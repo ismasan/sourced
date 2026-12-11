@@ -92,8 +92,9 @@ module MachineCompoundTest
     initial { command PlaceOrder => Placed }
 
     state Placed do
-      command StartThing => ThingMachine do |_context, cmd|
+      command StartThing => ThingMachine | ThingBegun do |_context, cmd|
         event ThingBegun, thing_id: cmd.payload.thing_id
+        event ThingMachine
       end
     end
 
@@ -557,7 +558,7 @@ RSpec.describe 'Sourced::Machine compound states' do
       commands = nodes.select { |n| n.type == 'command' }
       expect(commands.map(&:name)).to include(thing::Progress.name, M::Cancel.name)
       expect(commands.find { |n| n.name == M::StartThing.name }.produces)
-        .to contain_exactly(thing::State.type)
+        .to contain_exactly(thing::State.type, M::ThingBegun.type)
     end
   end
 

@@ -52,7 +52,7 @@ module MachineAlwaysTest
     initial { command OpenTrip => Open }
 
     state Open do
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
       command Review => Reviewing
     end
 
@@ -87,7 +87,7 @@ module MachineAlwaysTest
 
     state Collecting do
       always Ready, if: :enough?
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
     end
 
     final Ready
@@ -106,11 +106,11 @@ module MachineAlwaysTest
 
     initial do
       command OpenTrip => Shipping
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
     end
 
     state Shipping do
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
 
       region :a do
         initial { command ShipA => :a_checking }
@@ -169,7 +169,7 @@ RSpec.describe 'Sourced::Machine always' do
         evolve(MA::BookingAdded) { |trip, evt| trip.bookings << evt.payload.status }
         initial { command MA::OpenTrip => :open }
         state(:open) do
-          command(MA::AddBooking) { |_trip, cmd| event MA::BookingAdded, status: cmd.payload.status }
+          command(MA::AddBooking => MA::BookingAdded) { |_trip, cmd| event MA::BookingAdded, status: cmd.payload.status }
           command MA::Review => :reviewing
         end
         state(:reviewing) do

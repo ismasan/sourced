@@ -25,8 +25,8 @@ module MachineAtTest
 
     state :placed do
       command Cancel => :cancelled
-      command(Note) { |_context, _cmd| event Noted }
-      command(Review => [:approved, nil]) { |context, _cmd| to(:approved) if context[:reviews].zero? }
+      command(Note => Noted) { |_context, _cmd| event Noted }
+      command(Review => [:approved, nil]) { |context, _cmd| event(:approved) if context[:reviews].zero? }
 
       region :payment do
         initial { command Pay => :paid }

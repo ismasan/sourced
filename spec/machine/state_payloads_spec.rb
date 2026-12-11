@@ -23,7 +23,7 @@ module MachineStatePayloadsTest
 
     initial do
       command Place => Placed do |_order, cmd|
-        to Placed, amount: cmd.payload.amount
+        event Placed, amount: cmd.payload.amount
       end
     end
 
@@ -45,7 +45,7 @@ module MachineStatePayloadsTest
       Pay = Command(:pay) { attribute :amount, Integer }
       Paid = State(:paid) { attribute :amount, Integer }
 
-      initial { command(Pay => Paid) { |_shop, cmd| to Paid, amount: cmd.payload.amount } }
+      initial { command(Pay => Paid) { |_shop, cmd| event Paid, amount: cmd.payload.amount } }
       final Paid
     end
 
@@ -153,7 +153,7 @@ RSpec.describe 'Sourced::Machine state payloads' do
     end
   end
 
-  describe 'to(State, **attrs)' do
+  describe 'event(State, **attrs)' do
     it 'appends the state with its payload, which evolves the context' do
       instance = order.new(order_id: 'o1')
       placed, = instance.decide(order::Place.new(payload: { order_id: 'o1', amount: 10 }))
@@ -170,7 +170,7 @@ RSpec.describe 'Sourced::Machine state payloads' do
         go = Command(:go)
         gone = State(:gone) { attribute :amount, Integer }
 
-        initial { command(go => gone) { |_context, _cmd| to gone } }
+        initial { command(go => gone) { |_context, _cmd| event gone } }
         final gone
       end
 
@@ -189,12 +189,6 @@ RSpec.describe 'Sourced::Machine state payloads' do
     end
 
     {
-      'a blockless command' => proc do
-        go = Command(:go)
-        gone = State(:gone) { attribute :amount, Integer }
-        initial { command go => gone }
-        final gone
-      end,
       'always' => proc do
         go = Command(:go)
         gone = State(:gone) { attribute :amount, Integer }
@@ -225,6 +219,132 @@ RSpec.describe 'Sourced::Machine state payloads' do
     it 'refuses stopped at a state with required attributes' do
       expect { MachineStatePayloadsTest::StoppedWithData.validate! }
         .to raise_error(Sourced::Machine::DefinitionError, /stopped moves to .*Dropped without a block, so it can't fill .*'s reason/)
+    end
+  end
+
+  describe 'arrows' do
+    # @return [Sourced::Machine::CommandDef] the initial state's handler for +go+ => +outputs+
+    def declared(&outputs)
+      go = nil
+      machine = build do
+        go = Command(:go)
+        gone = State(:gone)
+        noted = Event(:noted)
+        initial { command(go => instance_exec(gone, noted, &outputs)) { |_context, _cmd| nil } }
+        final gone
+      end
+      machine.root.nodes.values.first.commands.fetch(go)
+    end
+
+    {
+      'a data event or nil' => [->(_gone, noted) { noted | nil }, [nil], 1, true],
+      'a data event, then a state' => [->(gone, noted) { noted | gone }, [:gone], 1, false],
+      'a data event, a state and nil' => [->(gone, noted) { noted | gone | nil }, [:gone, nil], 1, true],
+      'a state, a data event and nil' => [->(gone, noted) { gone | noted | nil }, [:gone, nil], 1, true],
+      'an Array' => [->(_gone, noted) { [:gone, noted, nil] }, [:gone, nil], 1, true]
+    }.each do |what, (outputs, targets, output_count, optional)|
+      it "declares #{what}" do
+        definition = declared(&outputs)
+
+        expect(definition.targets.map { |t| t && t.state.state_name }).to eq(targets)
+        expect(definition.outputs.size).to eq(output_count)
+        expect(definition.optional?).to eq(optional)
+      end
+    end
+
+    it 'refuses a command among the outputs' do
+      expect do
+        build do
+          go = Command(:go)
+          other = Command(:other)
+          initial { command(go => other) { |_context, _cmd| nil } }
+        end
+      end.to raise_error(Sourced::Machine::DefinitionError, /a handler appends events, got/)
+    end
+  end
+
+  describe 'a blockless command' do
+    # @return [Array(Class, Class)] the machine and its command
+    def blockless(command_attrs, state_attrs)
+      go = nil
+      machine = build do
+        go = Command(:go, &command_attrs)
+        gone = State(:gone, &state_attrs)
+        initial { command go => gone }
+        final gone
+      end
+      [machine, go]
+    end
+
+    it "fills the state from the command's attributes of the same names" do
+      machine, go = blockless(
+        -> { attribute :amount, Integer; attribute :note, String },
+        -> { attribute :amount, Sourced::Types::Numeric }
+      )
+      gone, = machine.new(order_id: 'o1').decide(go.new(payload: { order_id: 'o1', amount: 5, note: 'x' }))
+
+      expect(gone.payload.to_h).to eq(order_id: 'o1', amount: 5)
+    end
+
+    it "leaves the state's optional attributes it doesn't have to their defaults" do
+      machine, go = blockless(-> {}, -> { attribute :note, Sourced::Types::String.default('none') })
+      gone, = machine.new(order_id: 'o1').decide(go.new(payload: { order_id: 'o1' }))
+
+      expect(gone.payload.to_h).to eq(order_id: 'o1', note: 'none')
+    end
+
+    {
+      'a required attribute the command lacks' =>
+        [-> {}, -> { attribute :amount, Integer }, /without a block, and .* has no amount to fill it/],
+      'an attribute of another type' =>
+        [-> { attribute :amount, String }, -> { attribute :amount, Integer }, /'s amount \(String\) can't fill .*:gone's \(Integer\)/],
+      'an optional attribute for a required one' =>
+        [-> { attribute? :amount, Integer }, -> { attribute :amount, Integer }, /'s amount \(Integer, optional\) can't fill/]
+    }.each do |what, (command_attrs, state_attrs, message)|
+      it "refuses #{what}" do
+        expect { blockless(command_attrs, state_attrs).first.validate! }
+          .to raise_error(Sourced::Machine::DefinitionError, message)
+      end
+    end
+
+    it 'needs a block to append data events' do
+      expect do
+        build do
+          go = Command(:go)
+          noted = Event(:noted)
+          gone = State(:gone)
+          initial { command go => gone | noted }
+          final gone
+        end
+      end.to raise_error(Sourced::Machine::DefinitionError, /=> .*:gone \| .* needs a block to choose what to append/)
+    end
+  end
+
+  describe 'a blockless on' do
+    it "fills the state from the event's attributes of the same names" do
+      captured = nil
+      machine = build do
+        captured = Event(:captured) { attribute :amount, Integer }
+        paid = State(:paid) { attribute :amount, Integer }
+        initial { on captured => paid }
+        final paid
+      end
+      instance = machine.new(order_id: 'o1')
+      paid, = instance.__decide_on(captured.new(payload: { order_id: 'o1', amount: 7 }))
+
+      expect(paid.payload.to_h).to eq(order_id: 'o1', amount: 7)
+      expect(paid.transition.trigger).to eq(captured.type)
+    end
+
+    it "refuses an event that can't fill the state" do
+      expect do
+        build do
+          captured = Event(:captured)
+          paid = State(:paid) { attribute :amount, Integer }
+          initial { on captured => paid }
+          final paid
+        end.validate!
+      end.to raise_error(Sourced::Machine::DefinitionError, /on .* moves to .*:paid without a block, and .* has no amount to fill it/)
     end
   end
 

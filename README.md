@@ -837,11 +837,12 @@ class OrderMachine < Sourced::Machine
 
   # The initial state (a new machine)
   initial do
-    # What commands are allowed in this state
-    # what state they transition to
-    # and an optional block to validate or append custom data events
-    command PlaceOrder => Placed do |_order, cmd|
-      event OrderPlaced, total: cmd.payload.total # data, appended before the transition
+    # What commands are allowed in this state,
+    # what they may append (states they transition to, and data events),
+    # and a block that appends them, as a Decider's command does
+    command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
+      event OrderPlaced, total: cmd.payload.total # data
+      event Placed                                # a state: moves the machine there
     end
   end
 
@@ -858,12 +859,12 @@ class OrderMachine < Sourced::Machine
       # On its initial state, a payment accepts the StartPayment command
       # which is validated and can lead to Paying or Rejected states
       initial do
-        command StartPayment => Paying | Rejected do |order, cmd|
+        command StartPayment => Paying | Rejected | PaymentInfoAdded do |order, cmd|
           if order.total.positive?
             event PaymentInfoAdded, card: cmd.payload.card
-            to Paying
+            event Paying
           else
-            to Rejected
+            event Rejected
           end
         end
       end
@@ -892,9 +893,9 @@ class OrderMachine < Sourced::Machine
     # Shipping has its own life cycle
     region :shipping do
       initial do
-        command PackItem => Packed | nil do |order, cmd| # | nil: may stay put
+        command PackItem => Packed | ItemPacked do |order, cmd|
           event ItemPacked, sku: cmd.payload.sku
-          to Packed if order.all_packed?
+          event Packed if order.all_packed?  # else stays put
         end
       end
       state(Packed) { command DispatchShipment => Shipped }
@@ -926,14 +927,16 @@ end
 
 initial do
   command PlaceOrder => Placed do |_order, cmd|
-    to Placed, amount: cmd.payload.total   # the state's payload; its keys are filled in
+    event Placed, amount: cmd.payload.total   # the state's payload; its keys are filled in
   end
+  # without a block, a state takes the command's attributes of the same names:
+  # command Pay => Paid
 end
 
 evolve(Placed) { |order, evt| order[:amount] = evt.payload.amount }
 ```
 
-Only a handler's block can give a state data: wherever the machine moves without one (a blockless handler, `always`, `done`, `on_final`, a `start`'s `on_done`, `stopped`), the state is built from the partition keys, so `validate!` raises `Sourced::Machine::DefinitionError` for a target with required attributes beyond them. GWT `.at(Placed, amount: 10)` positions a machine with the state's payload.
+A blockless `command` or `on` fills its state from the trigger's attributes of the same names: `validate!` raises `Sourced::Machine::DefinitionError` unless each one the state takes is a subtype of the state's (required where the state's is), and the state's others are optional. Elsewhere the machine moves without a block (`always`, `done`, a blockless `children_done`, `on_final`, a `start`'s `on_done`, `stopped`) and the state is built from the partition keys, so `validate!` raises for a target with required attributes beyond them. GWT `.at(Placed, amount: 10)` positions a machine with the state's payload.
 
 Where the machine went is its `transition`, kept in the event's local metadata (`metadata[:__local][:transition]`, typed, and never copied onto messages correlated from it):
 
@@ -949,16 +952,16 @@ A state event can't be built without its transition (`Machine::MissingTransition
 
 `trigger` is the command or event type that moved the machine, or `'always'`, `'done'`, `'on_final'`, `'start'`, `'stop'`, `'children_done <child class name>'`. `source` and `target` are paths: state and region names joined with dots from the root, a compound state's sub-states directly under it (`working.progressed`). `exited` (innermost first) and `entered` (outermost first) are every state the move left and entered. Loading a machine replays these paths; transition rules aren't re-run.
 
-Command forms:
+A handler declares what it appends, as a [Decider](#decider)'s command does: states and data events, and `nil` when it may append nothing. `event` appends each, in the block's order: a state (its class, Symbol name, part or `.history`) moves the machine there, with the state's payload (`event Placed, amount: 10`), at most once per handler (else `Sourced::Machine::TransitionError`). Appending anything the arrow doesn't list, or nothing without `nil`, raises `Sourced::Machine::UndeclaredEventError` (a `Sourced::UndeclaredOutputError`), so the declarations are the machine's flow, drawn by the topology and `to_h` (`outputs`).
 
-| Form | Block | Transition |
+| Form | Block | Appends |
 |---|---|---|
-| `command Cmd => A` | optional: data events, raise to reject | to `A` (unless the block calls `to`) |
-| `command Cmd => A | B do … end` | required | to whichever the block passes to `to` |
-| `command Cmd => A | nil do … end` | required | to `A` if the block calls `to(A)`, else stays put |
-| `command Cmd do … end` | required | data only: same as `=> nil` |
+| `command Cmd => A` | none | moves to `A`, its attributes from `Cmd`'s |
+| `command Cmd => A | Noted do … end` | required | what the block appends: at least one of them |
+| `command Cmd => A | B | nil do … end` | required | what the block appends, or nothing |
+| `command Cmd do … end` | required | nothing (same as `=> nil`): validate, raise to reject |
 
-Targets can be unions (`A | B | nil`, `nil` last) or Arrays (`[:a, :b, nil]`). `to` picks the target, and takes the state's payload (`to Placed, amount: 10`); `event` only appends data events, and raises for a state class. A handler moves the machine at most once, to a declared target, or raises `Sourced::Machine::TransitionError`. Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, else `Sourced::Machine::InvalidEventError`: one declaring only some would be read into every partition sharing them. Dispatched messages aren't checked, since they're for other reactors' partitions.
+Outputs can be unions (`A | Noted | nil`, `nil` last) or Arrays (`[:a, :b, Noted, nil]`). Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, else `Sourced::Machine::InvalidEventError`: one declaring only some would be read into every partition sharing them. Dispatched messages aren't checked, since they're for other reactors' partitions.
 
 How it runs:
 
@@ -977,7 +980,7 @@ How it runs:
     always AwaitingSuppliers
   end
   ```
-- **`on Event => Target`** moves the machine when it claims an event another reactor appended, while the state is active. It's decided like a command (same targets, `to`, `nil`; the block gets `(context, event)`), under the claim's guard, and never while replaying. The event must carry the machine's partition keys.
+- **`on Event => Target`** moves the machine when it claims an event another reactor appended, while the state is active. It's decided like a command (same outputs, `event`, `nil`; the block gets `(context, event)`), under the claim's guard, and never while replaying. The event must carry the machine's partition keys.
 - **Eventless steps** (`always`, mounted parts' `on_final`, `done`, `children_done`, starting states' children) run after every decision until none applies, each appending its own state event, all in the decision's transaction. Guards see the context with the decision's events applied.
 - **Entry and exit actions are reactions**, run when the machine claims the state event, after the deciding transaction committed, and see the latest state. A transient state's entry actions run after the machine has already left it. They're skipped while replaying. See [Entry and exit actions](#entry-and-exit-actions).
 - **`after(delay => Command)`** dispatches commands delivered that long after the state was entered. The delay is seconds (`after(3600 => Expire)`) or a duration string, as `Message#at` takes it (`'1h'`, `'1h30m'`, `'P1D'`), up to weeks: months and years vary in length, so `after('1M' => …)` raises `Machine::DefinitionError` (give days, `'30d'`). The delay can also be computed from the context when the timer starts (as a block gets it), by a `#call(context)` returning seconds or a duration string: `after ->(ctx) { ctx[:sos_delay] } => SendSOS`. It's read once per entry (a later change to the context doesn't reschedule), and anything else it returns, `nil` included, raises `Machine::TimerError` in the reaction; `to_h` shows it as `delay: nil, computed: <its name>`. The commands are declared, so they show in the topology and `to_h`, and some state must accept them. Without a block, each is dispatched with the partition keys as its payload (so it can't require more). A block dispatches them itself: only the declared ones, and at least one unless it declares `| nil`, as entry and exit actions (else `React::UndeclaredMessageError`): `after('1h' => Remind | Expire) { |order, _evt| dispatch Remind, email: order[:email] }`, `after('1h' => Remind | nil) { … }`. A timer command delivered after the machine has left that state entry is refused, even where the command is accepted, so timers never need cancelling.
@@ -1252,7 +1255,7 @@ end
 
 Entering it enters the part at its start too (one `Working::State` event, `entered: ['working', 'working.started']`), and runs both states' entry actions, outermost first. Commands go to the deepest state that accepts them (`Progress` to the part, `Cancel` to the compound state); leaving it exits the part first. `machine.value` is `{ Working::State => Working::Progressed }`. A part's start can itself be compound (`started Open`), to any depth.
 
-The part class goes wherever a state does: handler targets (`=> Working`, `=> Working | Other`, `=> Working | nil`), `to(Working)`, `always`, `done`, `on_final`, `children_done`, `machine.in?(Working)`, and `Working.history` / `.history(deep: true)`. As a handler declaration it stands for `Working::State` too: `evolve(Working)` or `reaction(Working)`, in any projection or reactor, handle `Working::State` events, appended only by transitions to the compound state itself (entering the part), not by transitions to one of its sub-states (`Progress` appends `Working::Progressed`). In paths, the compound state is named after the last segment of the part prefix (`working`), so a machine can't place two parts whose prefixes end the same way, and an owner's own state can't share a part's prefix (`State(:working)` and `Working` would share a type): both raise `Sourced::Machine::DefinitionError`. A compound state can't be final.
+The part class goes wherever a state does: handler targets (`=> Working`, `=> Working | Other`, `=> Working | nil`), `event(Working)`, `always`, `done`, `on_final`, `children_done`, `machine.in?(Working)`, and `Working.history` / `.history(deep: true)`. As a handler declaration it stands for `Working::State` too: `evolve(Working)` or `reaction(Working)`, in any projection or reactor, handle `Working::State` events, appended only by transitions to the compound state itself (entering the part), not by transitions to one of its sub-states (`Progress` appends `Working::Progressed`). In paths, the compound state is named after the last segment of the part prefix (`working`), so a machine can't place two parts whose prefixes end the same way, and an owner's own state can't share a part's prefix (`State(:working)` and `Working` would share a type): both raise `Sourced::Machine::DefinitionError`. A compound state can't be final.
 
 Rules for parts:
 
@@ -2117,7 +2120,7 @@ Sourced.topology
   .map(&:name)
 ```
 
-Command and automation nodes for Deciders' and projectors' handlers produce what each `command Cmd => A | B` and `reaction Evt => C | D` declares, with no parsing of their blocks. A machine's command node lists its target states' types (and those its `always` steps lead to), its `Finished` when a target is a root final, and the `Started` of the children its `starts:` declares. A machine's data events (`event` in a handler) only change its context, so they aren't edges. Machine entry and `after` actions (`actions(<path>)`, producing what they declare), exit actions (`exit(<path>)`, consuming the transitions that can leave the state), `on` transitions, joins, and starting or stopping children appear as automations.
+Command and automation nodes for Deciders' and projectors' handlers produce what each `command Cmd => A | B` and `reaction Evt => C | D` declares, with no parsing of their blocks. A machine's command node lists its target states' types (and those its `always` steps lead to), the data events it declares, its `Finished` when a target is a root final, and the `Started` of the children its `starts:` declares. Machine entry and `after` actions (`actions(<path>)`, producing what they declare), exit actions (`exit(<path>)`, consuming the transitions that can leave the state), `on` transitions, joins, and starting or stopping children appear as automations.
 
 For a machine's own shape, `MyMachine.to_mermaid` returns a Mermaid `stateDiagram-v2`: states, regions as concurrent sections, compound states as nested states, and transitions labelled with the commands, events (`on PaymentCaptured`), joins (`done`, `always [guard]`) that take them, `/ starts LineItemMachine` for the children a handler starts, and `(H)` / `(H*)` for history targets. Data-only handlers that start children, and the children a state `stops`, go in a note on the state.
 

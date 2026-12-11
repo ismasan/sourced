@@ -28,8 +28,9 @@ module MachinePartitionTest
       evolve(NoteAdded) { |context, evt| context[:notes] << evt.payload.text }
 
       initial do
-        command AddNote => Open do |_context, cmd|
+        command AddNote => Open | NoteAdded do |_context, cmd|
           event NoteAdded, text: cmd.payload.text
+          event Open
         end
       end
 
@@ -89,10 +90,10 @@ module MachinePartitionTest
     Noted = Event(:noted)
 
     initial do
-      command(Note) { |_context, _cmd| event OrderNoted }
+      command(Note => OrderNoted) { |_context, _cmd| event OrderNoted }
       # Puts another line's id in an event declaring the key.
-      command(Misnote) { |_context, _cmd| event Noted, line_id: 'l2' }
-      command(Unindexed) { |_context, _cmd| event LineNotedUnindexed }
+      command(Misnote => Noted) { |_context, _cmd| event Noted, line_id: 'l2' }
+      command(Unindexed => LineNotedUnindexed) { |_context, _cmd| event LineNotedUnindexed }
     end
   end
 end

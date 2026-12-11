@@ -104,25 +104,26 @@ module MachineTest
     evolve(ItemAdded) { |cart, evt| cart.add(evt.payload.sku, evt.payload.qty, evt.payload.unit_price) }
 
     initial do
-      command OpenCart => Open do |_cart, cmd|
+      command OpenCart => Open | CartOpened do |_cart, cmd|
         event CartOpened, currency: cmd.payload.currency
+        event Open
       end
     end
 
     state Open do
       exit(ReleaseStock) { |cart, _transition| dispatch ReleaseStock, skus: cart.items.keys }
 
-      command AddItem do |_cart, cmd|
+      command AddItem => ItemAdded do |_cart, cmd|
         event ItemAdded, sku: cmd.payload.sku, qty: cmd.payload.qty, unit_price: cmd.payload.unit_price
       end
 
-      command Checkout => Ordered | Rejected do |cart, _cmd|
+      command Checkout => Ordered | Rejected | CheckoutRejected | CheckedOut do |cart, _cmd|
         if cart.empty?
           event CheckoutRejected, reason: 'empty'
-          to Rejected
+          event Rejected
         else
           event CheckedOut, total: cart.total
-          to Ordered
+          event Ordered
         end
       end
     end
@@ -172,8 +173,9 @@ module MachineTest
     evolve(NoteTaken) { |s, evt| s[:note] = evt.payload.note }
 
     initial do
-      command Ping => :pinged do |_s, cmd|
+      command Ping => [:pinged, NoteTaken] do |_s, cmd|
         event NoteTaken, note: cmd.payload.note
+        event :pinged
       end
     end
 
@@ -212,12 +214,13 @@ RSpec.describe Sourced::Machine do
         initial { command OpenCart => :open }
 
         state :open do
-          command AddItem do |_items, cmd|
+          command AddItem => ItemAdded do |_items, cmd|
             event ItemAdded, sku: cmd.payload.sku, qty: cmd.payload.qty, unit_price: cmd.payload.unit_price
           end
 
-          command Checkout => :ordered do |items, _cmd|
+          command Checkout => [:ordered, CheckedOut] do |items, _cmd|
             event CheckedOut, total: items.sum { it.payload.qty * it.payload.unit_price }
+            event :ordered
           end
         end
 
@@ -500,9 +503,9 @@ RSpec.describe Sourced::Machine do
       m = machine do
         pinged = State(:pinged)
         initial do
-          command Ping => pinged | nil do |_s, cmd|
+          command Ping => pinged | nil | NoteTaken do |_s, cmd|
             event NoteTaken, note: cmd.payload.note
-            to :pinged if cmd.payload.note == 'go'
+            event :pinged if cmd.payload.note == 'go'
           end
         end
         state :pinged
@@ -520,7 +523,7 @@ RSpec.describe Sourced::Machine do
     it 'takes targets as an array of symbols' do
       m = machine do
         initial do
-          command(Ping => [:pinged, nil]) { |_s, cmd| to :pinged if cmd.payload.note == 'go' }
+          command(Ping => [:pinged, nil]) { |_s, cmd| event :pinged if cmd.payload.note == 'go' }
         end
         state :pinged
       end
@@ -530,7 +533,7 @@ RSpec.describe Sourced::Machine do
         .then(moved(m, 'machine_test.ping', from: 'initial', to: 'pinged', cart_id: 'c1'))
     end
 
-    it "raises when a union handler doesn't choose a target" do
+    it "raises when a union handler appends nothing" do
       m = machine do
         pinged = State(:pinged)
         paid = State(:paid)
@@ -542,27 +545,27 @@ RSpec.describe Sourced::Machine do
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::TransitionError, /must move to one of .*::Pinged \| .*::Paid/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /appended nothing; declare .*::Pinged \| .*::Paid \| nil to allow it/)
     end
 
     it 'raises when a handler moves to a state it did not declare' do
       m = machine do
         initial do
-          command(Ping) { |_s, _cmd| to :pinged }
+          command(Ping) { |_s, _cmd| event :pinged }
         end
         state :pinged
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::TransitionError, /moved to .*::Pinged, not one of nil/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /moves to .*::Pinged, which its declaration \(nil\) doesn't list/)
     end
 
     it 'raises when a handler moves the machine twice' do
       m = machine do
         initial do
           command(Ping => %i[pinged paid]) do |_s, _cmd|
-            to :pinged
-            to :paid
+            event :pinged
+            event :paid
           end
         end
         state :pinged
@@ -573,17 +576,38 @@ RSpec.describe Sourced::Machine do
         .to raise_error(Sourced::Machine::TransitionError, /moved the machine twice/)
     end
 
-    it 'raises when a handler appends a state as an event' do
+    it 'moves when a handler appends a state, in the order of its events' do
       m = machine do
         pinged = State(:pinged)
         initial do
-          command(Ping => pinged) { |_s, _cmd| event pinged }
+          command(Ping => pinged | NoteTaken) do |_s, cmd|
+            event pinged
+            event NoteTaken, note: cmd.payload.note
+          end
+        end
+        state :pinged
+      end
+
+      with_reactor(m, cart_id: 'c1').when(Ping, cart_id: 'c1', note: 'go')
+        .then(
+          moved(m, 'machine_test.ping', from: 'initial', to: 'pinged', cart_id: 'c1'),
+          NoteTaken.new(payload: { cart_id: 'c1', note: 'go' })
+        )
+    end
+
+    it 'raises when a handler appends a data event it did not declare' do
+      m = machine do
+        initial do
+          command(Ping => :pinged) do |_s, cmd|
+            event NoteTaken, note: cmd.payload.note
+            event :pinged
+          end
         end
         state :pinged
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::Error, /is a state; move to it with to/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /appends .*NoteTaken, which its declaration \(.*::Pinged\) doesn't list/)
     end
 
     it 'raises when a handler appends a union of states as an event' do
@@ -598,13 +622,13 @@ RSpec.describe Sourced::Machine do
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::Error, /::Pinged \| .*::Ponged are states; move to one of them with to/)
+        .to raise_error(Sourced::Machine::Error, /::Pinged \| .*::Ponged is a union of states: append one of them/)
     end
 
     it 'raises when a data event is invalid' do
       m = machine do
         initial do
-          command(Notify => :noted) { |_s, cmd| event NoteTaken, note: cmd.payload.note }
+          command(Notify => [:noted, NoteTaken]) { |_s, cmd| event NoteTaken, note: cmd.payload.note; event :noted }
         end
         state :noted
       end

@@ -284,12 +284,12 @@ module Sourced
     end
 
     # What a handler appends: the states it moves to (and on, through the
-    # +always+ closure), its machine's +Finished+ when one is a root final, and
-    # the +Started+ of the children it declares. Its data events aren't edges.
+    # +always+ closure), the data events it declares, its machine's +Finished+
+    # when one is a root final, and the +Started+ of the children it declares.
     # @api private
     def self.handler_produces(machine, definition)
       reached = eventless_closure(machine, definition.state_targets)
-      types = reached.map(&:type)
+      types = reached.map(&:type) + definition.outputs.map(&:type)
       # Reaching a root final finishes a child machine.
       if machine.__finished_class && reached.any? { |handle| machine.root.nodes[handle]&.final? }
         types << machine.__finished_class.type

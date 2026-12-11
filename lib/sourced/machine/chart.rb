@@ -17,7 +17,8 @@ module Sourced
     #   +type: 'compound'+, its +states+ the part's states, its +initial+
     #   the part's start.
     # * Each command is one transition, listing every state it may move
-    #   to as +targets+ (empty for a data-only command). Transitions are listed
+    #   to as +targets+ (empty for a data-only command), and the data events
+    #   it may append as +outputs+ (types). Transitions are listed
     #   on the state that takes them, targets in any region.
     # * Joins and children use Sourced's names: +on_done+ (the +done+ join),
     #   +children_done+, +invoke+ (a state's +start+, +on_done+ by child
@@ -116,7 +117,8 @@ module Sourced
           on_done: on_done_joins(node),
           always: eventless(node, node.always),
           children_done: node.children_joins.map do |join|
-            { id: join.machine.group_id, targets: targets(node, join.definition.state_targets), **starts(join.definition) }
+            { id: join.machine.group_id, targets: targets(node, join.definition.state_targets),
+              outputs: join.definition.outputs.map(&:type), **starts(join.definition) }
           end,
           invoke: node.invokes.map do |spec|
             { id: spec.machine.group_id, src: spec.machine.name, on_done: finals_map(node, spec.machine, spec.on_done) }
@@ -168,6 +170,7 @@ module Sourced
           event: definition.command_class.type,
           label: definition.command_class.name.split('::').last,
           targets: targets(node, definition.state_targets),
+          outputs: definition.outputs.map(&:type),
           optional: definition.optional?,
           auto: definition.auto?,
           **starts(definition)
