@@ -131,7 +131,7 @@ module Sourced
                       node.invokes.flat_map { |spec| spec.on_done.values }
             own = targets.map { |handle| [node, resolve(node, handle), (handle in History) ? handle : nil] }
             mounted = node.regions.flat_map do |region|
-              region.on_final.map { |final, handle| [region.nodes.fetch(final), resolve(node, handle), nil] }
+              region.on_final.map { |final, handle| [region.nodes.fetch(final), resolve(node, handle), (handle in History) ? handle : nil] }
             end
             own + mounted
           end
@@ -152,6 +152,23 @@ module Sourced
       # @return [Array<Class>]
       def entered_by(node) = (@entered_by ||= entering_classes).fetch(node, NONE)
 
+      # The innermost region holding both ends of a transition: what it
+      # exits and enters is below it.
+      # @return [PlacedRegion, nil]
+      def domain(source, target)
+        lineage = target.region.lineage
+        source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+      end
+
+      # The states a transition enters down to +target+ from +domain+,
+      # outermost first.
+      # @return [Array<PlacedNode>]
+      def entry_chain(target, domain)
+        chain = [target]
+        chain.unshift(chain.first.region.parent) until chain.first.region.equal?(domain)
+        chain
+      end
+
       # @param handle [State] a state of the root region
       # @return [Array<String>] the paths starting at +handle+ enters
       def default_entry_paths(handle) = default_entry(root.nodes.fetch(handle)).map(&:path)
@@ -161,14 +178,10 @@ module Sourced
       def entering_classes
         entering = Hash.new { |h, k| h[k] = [] }
         transitions.each do |source, target, history|
-          lineage = target.region.lineage
-          domain = source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
-          next unless domain
+          next unless (region = domain(source, target))
 
-          chain = [target]
-          chain.unshift(chain.first.region.parent) until chain.first.region.equal?(domain)
           below = history ? descendants(target) : default_entry(target).drop(1)
-          (chain + below).each { |node| entering[node] << target.key }
+          (entry_chain(target, region) + below).each { |node| entering[node] << target.key }
         end
         if (started = @top.start_state)
           default_entry(root.nodes.fetch(started)).each { |node| entering[node] << @top::Started }

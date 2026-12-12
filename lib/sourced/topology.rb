@@ -199,7 +199,7 @@ module Sourced
         next if node.initial?
 
         entering = [node.key.type]
-        leaving = transitions.select { |source, target| exits?(source, target, node) }.map { |_, target| target.key.type }.uniq
+        leaving = transitions.select { |source, target| exits?(machine.tree, source, target, node) }.map { |_, target| target.key.type }.uniq
         timed = node.afters.flat_map { |timer| timer.commands.map(&:type) }
         entry_dispatched = (dispatched_by.call(node.entries) + timed).uniq
         automation.call(node.path, node.path, "actions(#{node.path})", entering, entry_dispatched) if entry_dispatched.any?
@@ -250,9 +250,8 @@ module Sourced
     # runtime's rule ({Machine::Runtime#transition_sets}): it leaves what is
     # active below the innermost region holding both, on +source+'s side.
     # @api private
-    def self.exits?(source, target, node)
-      lineage = target.region.lineage
-      domain = source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+    def self.exits?(tree, source, target, node)
+      domain = tree.domain(source, target)
       return false unless domain && node.region.lineage.include?(domain)
 
       # Active together with +source+: the same branch where their regions meet.

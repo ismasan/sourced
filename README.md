@@ -783,7 +783,7 @@ This reads the partition's whole history on every call, so it suits small partit
 
 ### Machines
 
-`Sourced::Machine` is Sourced's take on [statecharts](https://statecharts.dev). A machine's position is made of named **states**, declared with `State(:name)` and placed in the chart with `initial`, `state`, `final`, `started` and `stopped`. Each state lists the commands it accepts and the states each command may move to. Every move is recorded as an event of the target state's class; every other event the machine evolves is data, which only changes its domain `context`.
+`Sourced::Machine` is Sourced's take on [statecharts](https://statecharts.dev). A machine's position is made of named **states**, declared with `State(:name)` and placed in the chart with `initial`, `state`, `final`, `started` and `stopped`. Each state lists the commands it accepts and what each may append: the states it may move to, and other events. A state is a domain event: every move appends one of the target state's class, carrying the facts of the move in its payload, and its transition in metadata. Other events a handler appends are data, which only change the domain `context`.
 
 ```mermaid
 stateDiagram-v2
@@ -818,7 +818,8 @@ This diagram was generated from the code below:
 class OrderMachine < Sourced::Machine
   partition_by :order_id # before any state: their classes take the keys
 
-  Placed    = State(:placed) # OrderMachine::Placed, type 'order_machine.placed'
+  # OrderMachine::Placed, type 'order_machine.placed': a domain event
+  Placed    = State(:placed) { attribute :total, Integer }
   Paying    = State(:paying)
   Rejected  = State(:rejected)
   Paid      = State(:paid)
@@ -831,19 +832,16 @@ class OrderMachine < Sourced::Machine
   # Like any projection's, the context block takes no arguments.
   context { OrderState.new }
   # Evolve data context with event history for this machine
-  evolve(OrderPlaced) { |order, evt| order.total = evt.payload.total }
+  evolve(Placed) { |order, evt| order.total = evt.payload.total }
   evolve(PaymentInfoAdded) { |order, evt| order.card = evt.payload.card }
   evolve(ItemPacked) { |order, evt| order.packed << evt.payload.sku }
 
   # The initial state (a new machine)
   initial do
-    # What commands are allowed in this state,
-    # what they may append (states they transition to, and data events),
-    # and a block that appends them, as a Decider's command does
-    command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
-      event OrderPlaced, total: cmd.payload.total # data
-      event Placed                                # a state: moves the machine there
-    end
+    # What commands are allowed in this state, and what they may append
+    # (states they transition to, and data events), as a Decider's command.
+    # Without a block, Placed takes PlaceOrder's total
+    command PlaceOrder => Placed
   end
 
   # The Placed state has "regions"
@@ -929,6 +927,8 @@ initial do
   command PlaceOrder => Placed do |_order, cmd|
     event Placed, amount: cmd.payload.total   # the state's payload; its keys are filled in
   end
+  # an event takes the attributes it declares from a payload given whole:
+  # event Placed, cmd.payload
   # without a block, a state takes the command's attributes of the same names:
   # command Pay => Paid
 end
@@ -952,7 +952,7 @@ A state event can't be built without its transition (`Machine::MissingTransition
 
 `trigger` is the command or event type that moved the machine, or `'always'`, `'done'`, `'on_final'`, `'start'`, `'stop'`, `'children_done <child class name>'`. `source` and `target` are paths: state and region names joined with dots from the root, a compound state's sub-states directly under it (`working.progressed`). `exited` (innermost first) and `entered` (outermost first) are every state the move left and entered. Loading a machine replays these paths; transition rules aren't re-run.
 
-A handler declares what it appends, as a [Decider](#decider)'s command does: states and data events, and `nil` when it may append nothing. `event` appends each, in the block's order: a state (its class, Symbol name, part or `.history`) moves the machine there, with the state's payload (`event Placed, amount: 10`), at most once per handler (else `Sourced::Machine::TransitionError`). Appending anything the arrow doesn't list, or nothing without `nil`, raises `Sourced::Machine::UndeclaredEventError` (a `Sourced::UndeclaredOutputError`), so the declarations are the machine's flow, drawn by the topology and `to_h` (`outputs`).
+A handler declares what it appends, as a [Decider](#decider)'s command does: states and data events, and `nil` when it may append nothing. `event` appends each, in the block's order: a state (its class, Symbol name, part or `.history`) moves the machine there, with the state's payload (`event Placed, amount: 10`), at most once per handler (else `Sourced::Machine::TransitionError`). A `children_done` handler must move the machine (else `Sourced::Machine::TransitionError`), as its join holds until the machine leaves the state. Appending anything the arrow doesn't list, or nothing without `nil`, raises `Sourced::Machine::UndeclaredEventError` (a `Sourced::UndeclaredOutputError`), so the declarations are the machine's flow, drawn by the topology and `to_h` (`outputs`).
 
 | Form | Block | Appends |
 |---|---|---|

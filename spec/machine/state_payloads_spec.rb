@@ -320,6 +320,14 @@ RSpec.describe 'Sourced::Machine state payloads' do
       expect(gone.payload.to_h).to eq(order_id: 'o1', note: 'none')
     end
 
+    it "leaves out an optional attribute the command doesn't have" do
+      machine, go = blockless(-> { attribute? :note, String }, -> { attribute? :note, String })
+      gone, = machine.new(order_id: 'o1').decide(go.new(payload: { order_id: 'o1' }))
+
+      expect(gone.payload.to_h).to eq(order_id: 'o1')
+      expect(gone).to be_valid
+    end
+
     {
       'a required attribute the command lacks' =>
         [-> {}, -> { attribute :amount, Integer }, /without a block, and .* has no amount to fill it/],
@@ -361,6 +369,20 @@ RSpec.describe 'Sourced::Machine state payloads' do
 
       expect(paid.payload.to_h).to eq(order_id: 'o1', amount: 7)
       expect(paid.transition.trigger).to eq(captured.type)
+    end
+
+    it 'fills the state from an event given through #to_message' do
+      captured = nil
+      machine = build do
+        captured = Event(:captured) { attribute :amount, Integer }
+        paid = State(:paid) { attribute :amount, Integer }
+        initial { on captured => paid }
+        final paid
+      end
+      wrapped = Class.new(SimpleDelegator) { def to_message = __getobj__ }
+      paid, = machine.new(order_id: 'o1').__decide_on(wrapped.new(captured.new(payload: { order_id: 'o1', amount: 3 })))
+
+      expect(paid.payload.to_h).to eq(order_id: 'o1', amount: 3)
     end
 
     it "refuses an event that can't fill the state" do

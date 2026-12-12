@@ -349,7 +349,7 @@ module Sourced
       def __flatten_outputs(declared)
         case declared
         in nil then [nil]
-        in Targets then declared.members.flat_map { |member| __flatten_outputs(member) }
+        in Targets then __flatten_outputs(declared.members)
         in Array then declared.flat_map { |member| __flatten_outputs(member) }
         in Plumb::ValueClass if declared.children == [nil] then [nil]
         in Plumb::Or then declared.children.flat_map { |member| __flatten_outputs(member) }

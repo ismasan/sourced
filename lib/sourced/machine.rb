@@ -8,26 +8,26 @@ module Sourced
   #
   # A machine's position is its *states*: handles declared with
   # {.State} and placed with {.state}, {.final} or {.started}. Each
-  # state lists the commands it accepts, and the states each command
-  # may move the machine to. A state is also an event class: every move
-  # appends one event of the target state's class
-  # (+<type_prefix>.<name>+), whose {Transition} (in its local
-  # metadata) says which states it left and entered; the machine's position
-  # is replayed from those. Domain
-  # facts are data events, which only change the domain +context+:
+  # state lists the commands it accepts, and what each may append: the
+  # states it may move the machine to, and data events. A state is also a
+  # domain event class (+<type_prefix>.<name>+, its payload declared in
+  # {.State}'s block): every move appends one event of the target state's
+  # class, whose {Transition} (in its local metadata) says which states it
+  # left and entered; the machine's position is replayed from those. Data
+  # events only change the domain +context+:
   #
   #   class OrderMachine < Sourced::Machine
   #     partition_by :order_id
   #
-  #     Placed    = State(:placed)
+  #     Placed    = State(:placed) { attribute :total, Integer }
   #     Completed = State(:completed)
   #     Cancelled = State(:cancelled)
   #
   #     context { OrderState.new }
-  #     evolve(ItemAdded) { |order, evt| order.add(evt.payload.sku) }
+  #     evolve(Placed) { |order, evt| order.total = evt.payload.total }
   #
   #     initial do
-  #       command PlaceOrder => Placed
+  #       command PlaceOrder => Placed               # Placed's total from PlaceOrder's
   #     end
   #
   #     state Placed do
@@ -243,6 +243,8 @@ module Sourced
     CHILD_MESSAGES = %i[Stop Started Finished].freeze
 
     NONE = [].freeze
+    # What a blockless step built from the partition keys alone takes them from.
+    KEYS_ONLY = [nil].freeze
 
     # A state: a position in a machine's chart, and the event recording
     # a transition to it. {Machine.State} generates one subclass per name,
@@ -398,15 +400,14 @@ module Sourced
     # one at most per decision) and the data events (+outputs+). +nil+ among
     # the targets means it may append nothing. +starts+ are the children it
     # may start, +nil+ among them meaning starting any is optional.
-    CommandDef = Data.define(:command_class, :targets, :outputs, :block, :starts) do
-      def initialize(starts: NONE, outputs: NONE, **) = super
+    CommandDef = Data.define(:command_class, :targets, :outputs, :block, :starts, :state_targets) do
+      def initialize(targets:, starts: NONE, outputs: NONE, **)
+        super(targets:, starts:, outputs:, state_targets: targets.compact.freeze, **)
+      end
 
       # Without a block, moves to its only output, a state.
       def auto? = block.nil? && outputs.empty? && targets.size == 1 && !targets.first.nil?
       def optional? = targets.include?(nil)
-      # @return [Array<Class>] every class it may append: its states' and data events
-      def produced = state_targets.map(&:state).uniq + outputs
-      def state_targets = targets.compact
       def started_machines = starts.compact
       # Without a block, starts its only child from the message's payload.
       def auto_start? = block.nil? && starts.size == 1 && !starts.first.nil?
@@ -1189,8 +1190,7 @@ module Sourced
       # @param history [History, nil]
       # @return [Array(Array<PlacedNode>, Array<PlacedNode>)] exited and entered
       def transition_sets(source, target, history: nil)
-        lineage = target.region.lineage
-        domain = source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+        domain = @tree.domain(source, target)
         raise Error, "no region holds both #{source.label} and #{target.label}" unless domain
 
         exited = exits_from(current_node(domain)).reject(&:initial?)
@@ -1290,8 +1290,7 @@ module Sourced
 
       # @param last [Hash{PlacedRegion => Symbol}, nil] each region's history, for +history+
       def entry_path(target, domain, history:, last:)
-        chain = [target]
-        chain.unshift(chain.first.region.parent) until chain.first.region.equal?(domain)
+        chain = @tree.entry_chain(target, domain)
         chain.each_with_index.flat_map do |node, i|
           below = chain[i + 1]
           next [node] if below
@@ -1722,8 +1721,8 @@ module Sourced
           end
           __check_transient!(node) if node.transient?
           node.afters.each { |timer| __check_timer!(tree, node, timer, accepted) }
-          node.entries.each { |action| __check_action!(tree, node, 'entry', action) }
-          node.exits.each { |action| __check_action!(nil, node, 'exit', action) }
+          node.entries.each { |action| __check_action!(tree.entered_by(node), node, 'entry', action) }
+          node.exits.each { |action| __check_action!(KEYS_ONLY, node, 'exit', action) }
           node.always.each do |eventless|
             __check_target!(tree, node, eventless.target)
             __check_filled_state!("#{node.label}'s always", eventless.target.state)
@@ -1841,28 +1840,24 @@ module Sourced
         label = "#{node.label}'s after(#{timer.label})"
         timer.commands.each do |command|
           raise DefinitionError, "#{self}: #{label} dispatches #{command}, which no state accepts" unless accepted.include?(command)
-          __check_dispatched!(tree, node, label, command) unless timer.block
+          __check_dispatched!(tree.entered_by(node), node, label, command) unless timer.block
         end
       end
 
-      # A blockless +entry+ dispatches its commands built from the event
-      # entering the state; a blockless +exit+, from the partition keys
-      # (+tree+ nil), as the event at hand is the one leaving it.
-      def __check_action!(tree, node, what, action)
+      # A blockless action dispatches its commands built from +sources+:
+      # +entry+'s, the classes whose event can enter the state
+      # ({Tree#entered_by}); +exit+'s, +[nil]+ (the partition keys only),
+      # as the event at hand is the one leaving it.
+      def __check_action!(sources, node, what, action)
         return if action.block
 
-        action.outputs.messages.each { |message_class| __check_dispatched!(tree, node, "#{node.label}'s #{what}", message_class) }
+        action.outputs.messages.each { |message_class| __check_dispatched!(sources, node, "#{node.label}'s #{what}", message_class) }
       end
 
-      # What a blockless action dispatches takes the attributes of the same
-      # names from each class whose event can enter +node+ ({Tree#entered_by}),
-      # or else the partition keys only (+tree+ nil).
-      def __check_dispatched!(tree, node, label, message_class)
-        return __check_fillable!(label, message_class) unless tree
-
-        tree.entered_by(node).each do |entering|
-          __check_fill!(message_class, entering, "#{label} dispatches #{message_class} without a block, " \
-                                                 "taking #{entering}'s attributes (it enters #{node.path})")
+      def __check_dispatched!(sources, node, label, message_class)
+        sources.each do |source|
+          taking = source && ", taking #{source}'s attributes (it enters #{node.path})"
+          __check_fill!(message_class, source, "#{label} dispatches #{message_class} without a block#{taking}")
         end
       end
 
@@ -1885,25 +1880,33 @@ module Sourced
 
       # A blockless handler moves to its only output, a state, giving it the
       # trigger's attributes of the same names (+trigger+ nil for a
-      # +children_done+, which has none): the state's other attributes must
-      # be optional, and each one it takes must be a subtype of the state's,
-      # required where the state's is.
+      # +children_done+, which has none: the partition keys only).
       def __check_blockless_move!(definition, label, trigger: definition.command_class)
         return unless definition.auto?
 
-        handle = definition.targets.first.state
-        return __check_filled_state!(label, handle) unless trigger
+        __check_filled_state!(label, definition.targets.first.state, trigger)
+      end
 
-        __check_fill!(handle, trigger, "#{label} moves to #{handle} without a block")
+      # A state appended without a block to give it data.
+      def __check_filled_state!(label, handle, source = nil)
+        __check_fill!(handle, source, "#{label} moves to #{handle} without a block")
       end
 
       # +target+ built from +source+'s attributes of the same names (and the
       # partition keys): +target+'s others must be optional, and each one it
-      # takes a subtype of +target+'s, required where +target+'s is.
+      # takes a subtype of +target+'s, required where +target+'s is. Without
+      # a +source+, from the partition keys only.
       # @param what [String] the step, for errors
       def __check_fill!(target, source, what)
+        required = PartitionSchema.required_attributes(target)
+        unless source
+          missing = required - partition_keys
+          return if missing.empty?
+
+          raise DefinitionError, "#{self}: #{what}, so it can't fill #{target}'s #{missing.join(', ')}"
+        end
+
         given = PartitionSchema.attributes_of(source)
-        required = (target::Payload._schema.resolve({}).errors || {}).keys
         PartitionSchema.attributes_of(target).except(*partition_keys).each do |name, (type, _)|
           unless (source_type, optional = given[name])
             next unless required.include?(name)
@@ -1915,25 +1918,6 @@ module Sourced
           raise DefinitionError, "#{self}: #{what}, but #{source}'s #{name} " \
                                  "(#{source_type.inspect}#{', optional' if optional}) can't fill #{target}'s (#{type.inspect})"
         end
-      end
-
-      # A state appended where there's no block to give it data takes the
-      # partition keys only: its other attributes must be optional.
-      def __check_filled_state!(label, handle)
-        missing = (handle::Payload._schema.resolve({}).errors || {}).keys - partition_keys
-        return if missing.empty?
-
-        raise DefinitionError, "#{self}: #{label} moves to #{handle} without a block, " \
-                               "so it can't fill #{handle}'s #{missing.join(', ')}"
-      end
-
-      # What's dispatched without a block gets the partition keys only.
-      def __check_fillable!(label, message_class)
-        missing = (message_class::Payload._schema.resolve({}).errors || {}).keys - partition_keys
-        return if missing.empty?
-
-        raise DefinitionError, "#{self}: #{label} dispatches #{message_class} without a block, " \
-                               "so it can't fill #{message_class}'s #{missing.join(', ')}"
       end
 
       def __check_join!(tree, node)
@@ -2170,11 +2154,11 @@ module Sourced
     # @api private
     # @param target [PlacedNode]
     # @param trigger [String]
-    # @param attrs [Hash] the state's payload
+    # @param payload [Hash] the state's payload
     # @return [Array<Sourced::Message>] +target+'s state, and a +Finished+ at a child machine's root final
-    def __move_to(target, trigger:, attrs: Plumb::BLANK_HASH)
+    def __move_to(target, trigger:, payload: Plumb::BLANK_HASH)
       region = target.region.lineage.find { |candidate| @runtime.active?(candidate) }
-      deciding { transition(@runtime.current_node(region), target, trigger:, attrs:) }
+      deciding { transition(@runtime.current_node(region), target, trigger:, payload:) }
     end
 
     # Decide +event+, claimed, for the deepest active states that declare
@@ -2215,15 +2199,12 @@ module Sourced
       raise Error, "#{self.class}: events are appended by command, on and children_done handlers" unless @handler
 
       definition = @handler[:definition]
+      return __append(event_class.new(payload: with_partition_keys(event_class, payload))) if definition.outputs.include?(event_class)
+
       case event_class
       in Class if event_class < Sourced::Event && !Machine.handle?(event_class)
-        unless definition.outputs.include?(event_class)
-          raise UndeclaredEventError, "#{self.class}: #{@handler[:what]} appends #{event_class}, " \
-                                      "which its declaration (#{declared(definition)}) doesn't list"
-        end
-
-        @handler[:appended] += 1
-        __append(event_class.new(payload: with_partition_keys(event_class, payload)))
+        raise UndeclaredEventError, "#{self.class}: #{@handler[:what]} appends #{event_class}, " \
+                                    "which its declaration (#{declared(definition)}) doesn't list"
       in Targets
         raise Error, "#{self.class}: #{event_class} is a union of states: append one of them"
       else
@@ -2232,11 +2213,7 @@ module Sourced
           raise UndeclaredEventError, "#{self.class}: #{@handler[:what]} moves to #{target}, " \
                                       "which its declaration (#{declared(definition)}) doesn't list"
         end
-        raise TransitionError, "#{self.class}: #{@handler[:what]} moved the machine twice" if @handler[:moved]
-
-        @handler[:moved] = true
-        @handler[:appended] += 1
-        move(@handler[:node], target, trigger: @handler[:trigger], attrs: payload)
+        handler_move(target, payload)
         nil
       end
     end
@@ -2254,7 +2231,7 @@ module Sourced
           transition = message.transition
           transition.exited.each do |path|
             left = tree.node_at(path, message)
-            left.exits.each { |action| run_action(action, message, "#{left.path} exit", derive: false) }
+            left.exits.each { |action| run_action(action, message, "#{left.path} exit", source: nil) }
             left.invokes.each { |spec| stop_children(spec.machine, at: left.path) }
           end
           entered = transition.entered.map { |path| tree.node_at(path, message) }
@@ -2293,18 +2270,18 @@ module Sourced
 
     # Take a declared transition from +source+: to a state, or a {History}
     # of one, resolved from +from+ (the node that declares it).
-    def move(source, target, trigger:, from: source, attrs: Plumb::BLANK_HASH)
+    def move(source, target, trigger:, from: source, payload: Plumb::BLANK_HASH)
       history = (target in History) ? target : nil
-      transition(source, self.class.tree.resolve(from, target), trigger:, history:, attrs:)
+      transition(source, self.class.tree.resolve(from, target), trigger:, history:, payload:)
     end
 
     # Move from +source+ to +target+: append +target+'s state, and a
     # +Finished+ when it reaches one of a child machine's root finals.
-    def transition(source, target, trigger:, history: nil, attrs: Plumb::BLANK_HASH)
+    def transition(source, target, trigger:, history: nil, payload: Plumb::BLANK_HASH)
       exited, entered = @runtime.transition_sets(source, target, history:)
       klass = target.key
       __append(klass.new(
-        payload: with_partition_keys(klass, attrs),
+        payload: with_partition_keys(klass, payload),
         metadata: Transitional.metadata(
           trigger:, source: source.path, target: target.path,
           exited: exited.map(&:path), entered: entered.map(&:path)
@@ -2395,7 +2372,11 @@ module Sourced
           refs = @runtime.children(join.machine).select { |ref| ref.at.nil? }
           next if refs.empty? || !refs.all?(&:final?)
 
-          run_handler(node, join.definition, nil)
+          # The join holds until the machine leaves the state, so it must.
+          unless run_handler(node, join.definition, nil)
+            raise TransitionError, "#{self.class}: #{join.definition.command_class} must move to one of " \
+                                   "#{join.definition.state_targets.join(' | ')}"
+          end
           return true
         end
       end
@@ -2425,34 +2406,47 @@ module Sourced
     # Run one handler: its block, or, without one, the start of its only
     # child, or the move to its only output, a state whose payload is the
     # trigger's attributes it declares.
+    # @return [Boolean] whether it moved the machine
     def run_handler(node, definition, message)
       what = message ? message.to_message.class.to_s : definition.command_class
       trigger = message ? message.type : definition.command_class
-      @handler = { node:, what:, trigger:, definition:, starts: definition.starts, started: 0, appended: 0, moved: false }
+      @handler = { node:, what:, trigger:, definition:, started: 0, moved: false }
+      appended = @uncommitted_events.size
       if definition.block
         instance_exec(context, message, &definition.block)
       else
         start(definition.starts.first, message ? message.payload.to_h.except(*self.class.partition_keys) : {}) if definition.auto_start?
         if definition.auto?
-          event(definition.targets.first, derived_payload(definition.targets.first.state, message))
+          target = definition.targets.first
+          handler_move(target, derived_payload(message))
         end
       end
       if definition.must_start? && @handler[:started].zero?
         raise StartError, "#{self.class}: #{what} must start #{definition.starts.size > 1 ? 'one of ' : ''}#{Starts.new(members: definition.starts)}"
       end
-      return unless (@handler[:appended] + @handler[:started]).zero? && !definition.optional?
+      if @uncommitted_events.size == appended && !definition.optional?
+        raise UndeclaredEventError, "#{self.class}: #{what} appended nothing; declare #{declared(definition)} | nil to allow it"
+      end
 
-      raise UndeclaredEventError, "#{self.class}: #{what} appended nothing; declare #{declared(definition)} | nil to allow it"
+      @handler[:moved]
     ensure
       @handler = nil
     end
 
-    # What a blockless step builds from +message+: its attributes that
-    # +message_class+ declares (checked by +validate!+), the partition keys aside.
-    def derived_payload(message_class, message)
-      return Plumb::BLANK_HASH unless message
+    # The running handler's move to +target+, one per handler.
+    def handler_move(target, payload)
+      raise TransitionError, "#{self.class}: #{@handler[:what]} moved the machine twice" if @handler[:moved]
 
-      message.payload.to_h.slice(*message_class.payload_attribute_names).except(*self.class.partition_keys)
+      @handler[:moved] = true
+      move(@handler[:node], target, trigger: @handler[:trigger], payload:)
+    end
+
+    # What a blockless step builds from +message+ (nil: nothing, so the
+    # partition keys only): its payload, of which +message_class+ takes the
+    # attributes it declares (checked by +validate!+), as a handler's
+    # +event Foo, cmd.payload+ does.
+    def derived_payload(message)
+      message ? message.to_message.payload : Plumb::BLANK_HASH
     end
 
     def declared(definition) = [*definition.state_targets, *definition.outputs, *(definition.optional? ? ['nil'] : [])].join(' | ')
@@ -2470,7 +2464,7 @@ module Sourced
     # @raise [StartError] if the handler's +starts:+ doesn't declare +child+
     def start(child, payload = {})
       raise Error, "#{self.class}: start is for command, on and children_done handlers" unless @handler
-      unless Class === child && @handler[:starts].include?(child)
+      unless Class === child && @handler[:definition].starts.include?(child)
         raise StartError, "#{self.class}: #{@handler[:what]} starts #{child.inspect}, which its starts: doesn't declare"
       end
 
@@ -2538,15 +2532,15 @@ module Sourced
     # @param action [Action, StaticAfter, ComputedAfter]
     # @return [Array<Dispatcher>] what it dispatched
     # Without a block, each output takes the attributes of the same names
-    # from +transition+ when it's the event entering the state (+derive+),
-    # else the partition keys only.
-    def run_action(action, transition, label, derive: true)
+    # from +source+: the event entering the state, or nil (the partition
+    # keys only) for an exit, whose event is the one leaving it.
+    def run_action(action, transition, label, source: transition)
       __checking_outputs(action.outputs, label) do
         if action.block
           instance_exec(context, transition, &action.block)
         else
           action.outputs.messages.each do |message_class|
-            dispatch message_class, derive ? derived_payload(message_class, transition) : Plumb::BLANK_HASH
+            dispatch message_class, derived_payload(source)
           end
         end
         EMPTY_ARRAY # its block's return value isn't appended

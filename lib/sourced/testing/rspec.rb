@@ -55,8 +55,8 @@ module Sourced
         # their payload alone).
         Expected = Data.define(:message_class, :payload) do
           def self.build(klass, payload)
-            payload_type = klass._schema.to_h.find { |key, _| key.to_sym == :payload }&.last
-            new(message_class: klass, payload: payload_type ? payload_type.resolve(payload).value : payload)
+            payload = klass::Payload.resolve(payload).value if klass.const_defined?(:Payload)
+            new(message_class: klass, payload:)
           end
 
           # Compared as the expected message's class.
@@ -158,18 +158,18 @@ module Sourced
         #
         # @param target [Class<Sourced::Machine::State>, String] a state, or
         #   the path of one of its placements, for a part placed more than once
-        # @param attrs [Hash] the state's payload, beyond the partition keys
+        # @param payload [Hash] the state's payload, beyond the partition keys
         # @return [self]
         # @raise [ArgumentError] on a reactor that isn't a machine, after {#when},
         #   or for a state that isn't placed (or is placed more than once) in it
-        def at(target, **attrs)
+        def at(target, **payload)
           raise 'test case already asserted' if @asserted
           raise ArgumentError, "#{@reactor_class} isn't a Sourced::Machine: at positions machines" unless machine?
           raise ArgumentError, "#{@reactor_class}: at positions the machine before when, not after" if @when_messages.any?
 
           instance = @reactor_class.new(@partition_values)
           instance.evolve(@given_messages)
-          @given_messages.concat(instance.__move_to(placement(target), trigger: AT_TRIGGER, attrs:))
+          @given_messages.concat(instance.__move_to(placement(target), trigger: AT_TRIGGER, payload:))
           self
         end
 

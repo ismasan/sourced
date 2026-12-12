@@ -1015,6 +1015,22 @@ module MachineChildrenTest
           .to eq([[:spawn, nil], [:invoke, 'awaiting'], [:invoke, 'other']])
       end
 
+      it 'raises when a children_done handler leaves the machine where it was' do
+        parent = machine do
+          initial do
+            command AddLine, starts: LineItemMachine
+            children_done(LineItemMachine => [:done, LinesTallied]) { |_order| event LinesTallied, picked: '1' }
+          end
+          final :done
+        end
+        instance = parent.new(order_id: 'o1')
+        instance.evolve(instance.decide(AddLine.new(payload: { order_id: 'o1', line_id: 'l1', sku: 'A1' })))
+        instance.evolve([LineItemMachine::Finished.new(payload: { order_id: 'o1', line_id: 'l1', final: 'picked' })])
+
+        expect { instance.__decide_eventless }
+          .to raise_error(Sourced::Machine::TransitionError, /children_done .*LineItemMachine must move to one of .*::Done/)
+      end
+
       describe 'a child started by handlers and by a state' do
         let(:parent) do
           machine do

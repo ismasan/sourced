@@ -264,14 +264,11 @@ module Sourced
 
       # The histories something targets, by their state's path.
       def history_targets
-        @tree.all_nodes.each_with_object(Hash.new { |h, k| h[k] = [] }) do |node, found|
-          definitions = node.commands.values + node.ons.values + node.children_joins.map(&:definition)
-          targets = definitions.flat_map(&:state_targets) + (node.always + node.dones).map(&:target) +
-                    node.invokes.flat_map { |spec| spec.on_done.values } + node.regions.flat_map { |region| region.on_final.values }
-          targets.grep(History).each do |history|
-            list = found[@tree.resolve(node, history).path]
-            list << history unless list.include?(history)
-          end
+        @tree.transitions.each_with_object(Hash.new { |h, k| h[k] = [] }) do |(_, target, history), found|
+          next unless history
+
+          list = found[target.path]
+          list << history unless list.include?(history)
         end
       end
     end
