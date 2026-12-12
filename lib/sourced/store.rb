@@ -138,6 +138,20 @@ module Sourced
     # When a message was created, as an instant: the expression the
     # created_at index is on, which queries must use as written to use it.
     CREATED_AT_INSTANT = "unixepoch(created_at, 'subsec')"
+    # A message row's columns, in the order #deserialize_values takes them.
+    MESSAGE_COLUMNS = 'm.position, m.message_id, m.message_type, m.causation_id, m.correlation_id, ' \
+                      'm.payload, m.metadata, m.tags, m.created_at'
+    # Distinct statements a store prepares (see #statement); past it, the
+    # rest run unprepared.
+    STATEMENTS_LIMIT = 500
+
+    # SQL registered with the database as a named prepared statement: Sequel's
+    # SQLite adapter prepares its +prepared_sql+ once per connection, logging
+    # it with each execution.
+    PreparedSQL = Data.define(:prepared_sql) do
+      def log_sql = true
+    end
+    private_constant :PreparedSQL
 
     # How a group's pending messages are found: the types it claims and its
     # partition keys, both sorted. +digest+ identifies the rule on the group's
@@ -225,6 +239,13 @@ module Sourced
       # group's partitioning. { type_string => :id }. Types absent here default
       # to :payload. Populated by register_consumer_group.
       @type_index_basis = {}
+
+      # Prepared statements' names, by SQL (see #prepare) and by key (see
+      # #static_statement), read and written under @statements_lock: fibers
+      # and threads share a store.
+      @statements = {}
+      @static_statements = {}
+      @statements_lock = Mutex.new
     end
 
     # @return [String]
@@ -383,6 +404,8 @@ module Sourced
 
       last_position = nil
       positions = []
+      # The appended messages' key pair ids, by [name, value].
+      kp_id_cache = {}
 
       # #transaction is IMMEDIATE: this reads (the guard conflict check) before
       # it writes (the inserts), which under WAL would otherwise risk
@@ -407,7 +430,11 @@ module Sourced
             tags_json = encoded['tags'].empty? ? nil : JSON.dump(encoded['tags'])
 
             # insert returns last_insert_rowid on SQLite — no need for a separate SELECT
-            last_position = db[@messages_table].insert(
+            last_position = insert_row(static_statement(:insert_message) { <<~SQL }, {
+              INSERT INTO #{@messages_table}
+                (message_id, message_type, causation_id, correlation_id, payload, metadata, tags, created_at)
+              VALUES (:message_id, :message_type, :causation_id, :correlation_id, :payload, :metadata, :tags, :created_at)
+            SQL
               message_id: msg.id,
               message_type: msg.type,
               causation_id: msg.causation_id,
@@ -416,26 +443,20 @@ module Sourced
               metadata: metadata_json,
               tags: tags_json,
               created_at: msg.created_at.iso8601(6)
-            )
+            })
             positions << last_position
 
-            # Upsert key pairs and link to message in 2 statements (was 3):
-            # 1. INSERT OR IGNORE the key_pair
-            # 2. INSERT message_key_pair with key_pair_id resolved via subquery
             indexed_keys[i].each do |name, value|
-              db.run("INSERT OR IGNORE INTO #{@key_pairs_table} (name, value) VALUES (#{db.literal(name)}, #{db.literal(value)})")
-              db.run(<<~SQL)
-                INSERT INTO #{@message_key_pairs_table} (message_position, key_pair_id)
-                SELECT #{db.literal(last_position)}, id
-                FROM #{@key_pairs_table}
-                WHERE name = #{db.literal(name)} AND value = #{db.literal(value)}
+              kp_id = kp_id_cache[[name, value]] ||= key_pair_id(name, value)
+              update_rows(static_statement(:insert_message_key_pair) { <<~SQL }, position: last_position, key_pair_id: kp_id)
+                INSERT INTO #{@message_key_pairs_table} (message_position, key_pair_id) VALUES (:position, :key_pair_id)
               SQL
             end
           end
 
           # Only immediate messages create and mark offsets; scheduled ones do
           # when promoted (re-appended) by #update_schedule!.
-          ensure_offsets_for_registered_groups(to_append.map(&:type), indexed_keys, positions)
+          ensure_offsets_for_registered_groups(to_append.map(&:type), indexed_keys, positions, kp_id_cache)
         end
 
         # Announce once the messages are visible: after the *outermost*
@@ -580,7 +601,9 @@ module Sourced
     # @return [String, nil] nil when the read runs no query
     # @raise [Selector::UnboundKeyError] for a selector with unbound keys
     def read_sql(selector, after_position: nil, limit: nil)
-      messages_sql(selector.bound!, after: after_position, limit:)
+      binds = {}
+      sql = messages_sql(selector.bound!, binds, after: after_position, limit:)
+      sql && inline_binds(sql, binds)
     end
 
     # Register a consumer group. Idempotent.
@@ -780,13 +803,16 @@ module Sourced
 
       partition_by = claim_keys(selector)
       rule = (@pending_rules[group_id] = ClaimRule.for(selector.type_names, partition_by))
-      cg = db[@consumer_groups_table]
-        .where(group_id: group_id, status: CLAIMABLE)
-        # retry_at is UTC (see GroupUpdater#updates): ISO 8601 strings compare
-        # as times only in one offset, which local time changes at DST.
-        .where { Sequel.|({retry_at: nil}, Sequel.lit('retry_at <= ?', Time.now.utc.iso8601)) }
-        .first
-      return nil unless cg
+      # retry_at is UTC (see GroupUpdater#updates): ISO 8601 strings compare
+      # as times only in one offset, which local time changes at DST.
+      row = select_first(static_statement(:claimable_group) { <<~SQL }, group_id:, now: Time.now.utc.iso8601)
+        SELECT id, status, partition_by, claim_digest, error_context FROM #{@consumer_groups_table}
+        WHERE group_id = :group_id AND status IN (#{CLAIMABLE.map { |s| db.literal(s) }.join(', ')})
+          AND (retry_at IS NULL OR retry_at <= :now)
+      SQL
+      return nil unless row
+
+      cg = %i[id status partition_by claim_digest error_context].zip(row).to_h
 
       registered_keys = cg[:partition_by] && JSON.parse(cg[:partition_by])
       unless registered_keys == partition_by
@@ -832,9 +858,10 @@ module Sourced
     # is pending after all, recompute its +next_position+, release it and
     # return nil.
     def read_claim(group_id, cg, claimed, selector, batch_size)
-      key_pairs = db[@key_pairs_table]
-        .where(id: db[@offset_key_pairs_table].where(offset_id: claimed[:offset_id]).select(:key_pair_id))
-        .select_map(%i[id name value])
+      key_pairs = select_rows(static_statement(:offset_key_pairs) { <<~SQL }, offset_id: claimed[:offset_id])
+        SELECT id, name, value FROM #{@key_pairs_table}
+        WHERE id IN (SELECT key_pair_id FROM #{@offset_key_pairs_table} WHERE offset_id = :offset_id)
+      SQL
       key_pair_ids = key_pairs.map(&:first)
       partition_value = key_pairs.to_h { |_, name, value| [name, value] }
 
@@ -848,12 +875,7 @@ module Sourced
       end
 
       if messages.empty?
-        db[@offsets_table].where(id: claimed[:offset_id], version: claimed[:version]).update(
-          next_position: next_position_after(group_id, claimed[:last_position]),
-          claimed: 0,
-          claimed_at: nil,
-          claimed_by: nil
-        )
+        advance_claimed_offset(group_id, **claimed.slice(:offset_id, :version), position: claimed[:last_position])
         check_empty_claim_mark(group_id, claimed, selector, key_pair_index)
         return nil
       end
@@ -907,16 +929,7 @@ module Sourced
     # @param position [Integer] position of the last processed message
     # @return [void]
     def ack(group_id, offset_id:, version:, position:)
-      cg = db[@consumer_groups_table].where(group_id: group_id).first
-      return unless cg
-
-      db[@offsets_table].where(id: offset_id, version:, consumer_group_id: cg[:id]).update(
-        last_position: position,
-        next_position: next_position_after(group_id, position),
-        claimed: 0,
-        claimed_at: nil,
-        claimed_by: nil
-      )
+      advance_claimed_offset(group_id, offset_id:, version:, position:)
     end
 
     # Acknowledge processing in queue (delete-on-ack) mode: delete the processed
@@ -937,19 +950,10 @@ module Sourced
     # @param positions [Array<Integer>] positions of the processed messages to delete
     # @return [void]
     def ack_and_delete(group_id, offset_id:, version:, positions:)
-      cg = db[@consumer_groups_table].where(group_id: group_id).first
-      return unless cg
-
       positions = Array(positions)
       return if positions.empty?
 
-      acked = db[@offsets_table].where(id: offset_id, version:, consumer_group_id: cg[:id]).update(
-        last_position: positions.max,
-        next_position: next_position_after(group_id, positions.max),
-        claimed: 0,
-        claimed_at: nil,
-        claimed_by: nil
-      )
+      acked = advance_claimed_offset(group_id, offset_id:, version:, position: positions.max)
       delete_messages(positions) unless acked.zero?
     end
 
@@ -960,10 +964,9 @@ module Sourced
     # @param positions [Array<Integer>] positions to delete
     # @return [Integer] number of messages deleted
     def delete_messages(positions)
-      positions = Array(positions)
-      return 0 if positions.empty?
-
-      db[@messages_table].where(position: positions).delete
+      update_rows(static_statement(:delete_messages) { <<~SQL }, positions: JSON.dump(Array(positions)))
+        DELETE FROM #{@messages_table} WHERE position IN (SELECT value FROM json_each(:positions))
+      SQL
     end
 
     # Release a claim without advancing the offset. Use for error recovery
@@ -975,14 +978,11 @@ module Sourced
     #   the offset has moved on from it
     # @return [void]
     def release(group_id, offset_id:, version:)
-      cg = db[@consumer_groups_table].where(group_id: group_id).first
-      return unless cg
-
-      db[@offsets_table].where(id: offset_id, version:, consumer_group_id: cg[:id]).update(
-        claimed: 0,
-        claimed_at: nil,
-        claimed_by: nil
-      )
+      update_rows(static_statement(:release) { <<~SQL }, group_id:, offset_id:, version:)
+        UPDATE #{@offsets_table} SET claimed = 0, claimed_at = NULL, claimed_by = NULL
+        WHERE id = :offset_id AND version = :version
+          AND consumer_group_id = (SELECT id FROM #{@consumer_groups_table} WHERE group_id = :group_id)
+      SQL
     end
 
     # Raised by {#read_snapshot} / {#write_snapshot} for a group that wasn't
@@ -1157,9 +1157,12 @@ module Sourced
         positions = by_position.keys
         types = by_position.values.map { _1.first[:message_type] }
         indexed_keys = by_position.values.map { |rs| rs.map { [_1[:name], _1[:value]] } }
-        kp_id_cache = rows.to_h { ["#{_1[:name]}:#{_1[:value]}", _1[:kp_id]] }
-        count = mark_pending(group[:cg_id], rule.partition_by, rule.types.to_set, types, indexed_keys, positions,
-                             kp_id_cache, sweep: true)
+        kp_id_cache = rows.to_h { [[_1[:name], _1[:value]], _1[:kp_id]] }
+        # One transaction: one write lock for the partitions it marks, one UPDATE each.
+        count = transaction do
+          mark_pending(group[:cg_id], rule.partition_by, rule.types.to_set, types, indexed_keys, positions,
+                       kp_id_cache, sweep: true)
+        end
         marked[group_id] = count if count.positive?
       end
     end
@@ -1409,7 +1412,7 @@ module Sourced
     #
     # @return [Integer] max position, or 0 if the store is empty
     def latest_position
-      db[@messages_table].max(:position) || 0
+      select_first(static_statement(:latest_position) { "SELECT MAX(position) FROM #{@messages_table}" })[0] || 0
     end
 
     # The {Types::StartPoint} a group that doesn't exist yet starts from:
@@ -1558,31 +1561,17 @@ module Sourced
     # @param types [Array<String>] each appended message's type
     # @param indexed_keys [Array<Array<Array(String, String)>>] each appended
     #   message's {#effective_keys}, as indexed
+    # @param kp_id_cache [Hash{Array(String, String) => Integer}] their key pair ids, by [name, value]
     # @return [void]
-    def ensure_offsets_for_registered_groups(types, indexed_keys, positions)
+    def ensure_offsets_for_registered_groups(types, indexed_keys, positions, kp_id_cache)
       return if @registered_groups.empty?
 
-      # Collect partition attribute names across eagerly-offset groups.
       # id-partitioned (queue) groups are excluded: id is high-cardinality, so
       # they use lazy discovery in claim_next instead of eager per-message offsets.
       eager_groups = @registered_groups.each_value.reject do |gi|
         gi[:partition_by].nil? || gi[:partition_by].empty? || gi[:id_partitioned]
       end
       return if eager_groups.empty?
-
-      attr_names = eager_groups.flat_map { |gi| gi[:partition_by] }.uniq
-
-      # Pre-fetch the appended messages' partition key_pair IDs, keyed by "name:value"
-      values_by_name = Hash.new { |h, k| h[k] = Set.new }
-      indexed_keys.each do |pairs|
-        pairs.each { |name, value| values_by_name[name] << value if attr_names.include?(name) }
-      end
-      kp_id_cache = {}
-      values_by_name.each do |name, values|
-        db[@key_pairs_table].where(name:, value: values.to_a).each do |row|
-          kp_id_cache["#{row[:name]}:#{row[:value]}"] = row[:id]
-        end
-      end
 
       eager_groups.each do |group_info|
         partition_by = group_info[:partition_by]
@@ -1603,7 +1592,7 @@ module Sourced
           seen << pk
 
           kp_ids = partition_by.map do |attr|
-            kp_id_cache.fetch("#{attr}:#{values[attr]}") { raise KeyError, "key pair #{attr}:#{values[attr]} was not indexed" }
+            kp_id_cache.fetch([attr, values[attr]]) { raise KeyError, "key pair #{attr}:#{values[attr]} was not indexed" }
           end
 
           create_offset_with_key_pairs(cg_id, partition_by, values, kp_ids)
@@ -1617,7 +1606,7 @@ module Sourced
     # are in, where it isn't set, at each one's first position (positions
     # only grow, so a set +next_position+ is already at or before the
     # message). A message carrying every partition key is in one partition,
-    # marked by its partition key (the offsets' unique index), in chunks. One
+    # marked by its partition key (the offsets' unique index). One
     # carrying some is in every partition whose offset has the key pairs it
     # carries: one UPDATE per distinct set of them, where the unary + keeps
     # consumer_group_id off the offsets indexes, so SQLite looks offsets up by
@@ -1628,7 +1617,7 @@ module Sourced
     # is before the message: one that has processed it, or is processing it,
     # isn't pending for it.
     #
-    # @param kp_id_cache [Hash{String => Integer}] +"name:value"+ => key pair id
+    # @param kp_id_cache [Hash{Array(String, String) => Integer}] key pair ids, by [name, value]
     # @param sweep [Boolean]
     # @return [Integer] offsets marked
     def mark_pending(cg_id, partition_by, group_types, types, indexed_keys, positions, kp_id_cache, sweep: false)
@@ -1641,34 +1630,35 @@ module Sourced
         if values.size == partition_by.size
           first_by_key[build_partition_key(partition_by, values)] ||= positions[i]
         elsif values.any?
-          kp_ids = values.map { |name, value| kp_id_cache["#{name}:#{value}"] }.compact
+          kp_ids = values.map { |name, value| kp_id_cache[[name, value]] }.compact
           first_by_pairs[kp_ids.sort] ||= positions[i] if kp_ids.any?
         end
       end
 
+      swept = sweep ? 'AND claimed = 0 AND last_position < :position' : ''
       marked = 0
-      first_by_key.each_slice(500) do |slice|
-        cases = "CASE partition_key #{slice.map { |key, position| "WHEN #{db.literal(key)} THEN #{db.literal(position)}" }.join(' ')} END"
-        marked += db.execute_dui(<<~SQL)
-          UPDATE #{@offsets_table} SET next_position = #{cases}
-          WHERE consumer_group_id = #{db.literal(cg_id)}
-            AND partition_key IN (#{slice.map { |key, _| db.literal(key) }.join(', ')})
-            AND next_position IS NULL
-            #{"AND claimed = 0 AND last_position < #{cases}" if sweep}
-        SQL
+      by_key_sql = static_statement([:mark_pending_by_key, sweep]) { <<~SQL }
+        UPDATE #{@offsets_table} SET next_position = :position
+        WHERE consumer_group_id = :cg_id AND partition_key = :partition_key
+          AND next_position IS NULL
+          #{swept}
+      SQL
+      first_by_key.each do |partition_key, position|
+        marked += update_rows(by_key_sql, cg_id:, partition_key:, position:)
       end
 
       first_by_pairs.each do |kp_ids, position|
-        marked += db.execute_dui(<<~SQL)
-          UPDATE #{@offsets_table} SET next_position = #{db.literal(position)}
-          WHERE +consumer_group_id = #{db.literal(cg_id)}
+        args = { cg_id:, position:, kp_ids: JSON.dump(kp_ids), count: kp_ids.size }
+        marked += update_rows(static_statement([:mark_pending_by_pairs, sweep]) { <<~SQL }, args)
+          UPDATE #{@offsets_table} SET next_position = :position
+          WHERE +consumer_group_id = :cg_id
             AND next_position IS NULL
-            #{"AND claimed = 0 AND last_position < #{db.literal(position)}" if sweep}
+            #{swept}
             AND id IN (
               SELECT offset_id FROM #{@offset_key_pairs_table}
-              WHERE key_pair_id IN (#{kp_ids.map { |id| db.literal(id) }.join(', ')})
+              WHERE key_pair_id IN (SELECT value FROM json_each(:kp_ids))
               GROUP BY offset_id
-              HAVING COUNT(*) = #{kp_ids.size}
+              HAVING COUNT(*) = :count
             )
         SQL
       end
@@ -1700,13 +1690,51 @@ module Sourced
     # @return [void]
     def discover_new_partitions(cg_id, rule)
       partition_by = rule.partition_by
-      handled_types = rule.types
-      cg = db[@consumer_groups_table].where(id: cg_id).first
-      discovery_pos = cg[:discovery_position]
+      discovery_pos = select_first(static_statement(:discovery_position) { <<~SQL }, cg_id:)[0]
+        SELECT discovery_position FROM #{@consumer_groups_table} WHERE id = :cg_id
+      SQL
       upper = latest_position
       return if upper <= discovery_pos
 
-      types_list = handled_types.map { |t| db.literal(t) }.join(', ')
+      # Each row: kp_id_0, val_0, kp_id_1, val_1, …, min_pos
+      rows = select_rows(static_statement([:discover, rule.digest]) { discovery_sql(rule) }, after: discovery_pos, upper:)
+
+      if rows.any?
+        db.transaction do
+          rows.each do |row|
+            values = {}
+            kp_ids = []
+            partition_by.each_with_index do |attr, i|
+              kp_ids << row[2 * i]
+              values[attr] = row[(2 * i) + 1]
+            end
+
+            # INSERT OR IGNORE handles duplicates — no need to pre-filter.
+            # At most DISCOVERY_BATCH_SIZE (100) tuples per call, so the
+            # cost of re-attempting known offsets is bounded.
+            create_offset_with_key_pairs(cg_id, partition_by, values, kp_ids, rule:)
+          end
+        end
+      end
+
+      new_watermark = rows.size < DISCOVERY_BATCH_SIZE ? upper : rows.last.last - 1
+
+      if new_watermark > discovery_pos
+        db[@consumer_groups_table].where(id: cg_id).update(
+          discovery_position: new_watermark,
+          updated_at: Time.now.iso8601
+        )
+      end
+    end
+
+    # The discovery query under +rule+: each partition's key pairs and
+    # values, and its first position, among messages of the rule's types
+    # between +:after+ and +:upper+.
+    #
+    # @return [String]
+    def discovery_sql(rule)
+      partition_by = rule.partition_by
+      types_list = rule.types.map { |t| db.literal(t) }.join(', ')
 
       # CTE per partition attribute: pre-joins message_key_pairs with key_pairs
       # so the main query only self-joins on the CTEs (N joins instead of 2N).
@@ -1730,48 +1758,19 @@ module Sourced
       # Discover all partition tuples in the window (no NOT EXISTS — fast).
       # Duplicates are filtered in Ruby against known partition_keys, and
       # INSERT OR IGNORE handles any remaining races.
-      sql = <<~SQL
+      <<~SQL
         WITH #{ctes.join(",\n")}
         SELECT #{selects.join(', ')},
                MIN(m.position) AS min_pos
         FROM #{@messages_table} m
         #{joins.join("\n")}
         WHERE m.message_type IN (#{types_list})
-          AND m.position > #{db.literal(discovery_pos)}
-          AND m.position <= #{db.literal(upper)}
+          AND m.position > :after
+          AND m.position <= :upper
         GROUP BY #{group_by}
         ORDER BY min_pos ASC
         LIMIT #{DISCOVERY_BATCH_SIZE}
       SQL
-
-      rows = db.fetch(sql).all
-
-      if rows.any?
-        db.transaction do
-          rows.each do |row|
-            values = {}
-            kp_ids = []
-            partition_by.each_with_index do |attr, i|
-              values[attr] = row[:"val_#{i}"]
-              kp_ids << row[:"kp_id_#{i}"]
-            end
-
-            # INSERT OR IGNORE handles duplicates — no need to pre-filter.
-            # At most DISCOVERY_BATCH_SIZE (100) tuples per call, so the
-            # cost of re-attempting known offsets is bounded.
-            create_offset_with_key_pairs(cg_id, partition_by, values, kp_ids, rule:)
-          end
-        end
-      end
-
-      new_watermark = rows.size < DISCOVERY_BATCH_SIZE ? upper : rows.last[:min_pos] - 1
-
-      if new_watermark > discovery_pos
-        db[@consumer_groups_table].where(id: cg_id).update(
-          discovery_position: new_watermark,
-          updated_at: Time.now.iso8601
-        )
-      end
     end
 
     # Ensure an offset row exists for a specific partition (by attribute values).
@@ -1786,10 +1785,10 @@ module Sourced
       partition_by = partition.keys.sort
       kp_ids = []
       partition_by.each do |attr|
-        kp = db[@key_pairs_table].where(name: attr, value: partition[attr].to_s).first
-        return nil unless kp
+        kp_id = find_key_pair_id(attr, partition[attr].to_s)
+        return nil unless kp_id
 
-        kp_ids << kp[:id]
+        kp_ids << kp_id
       end
 
       create_offset_with_key_pairs(cg_id, partition_by, partition, kp_ids, rule: @pending_rules[group_id])
@@ -1809,24 +1808,27 @@ module Sourced
     def create_offset_with_key_pairs(cg_id, partition_by, values, kp_ids, rule: nil)
       partition_key = build_partition_key(partition_by, values)
 
-      db.run(<<~SQL)
+      update_rows(static_statement(:insert_offset) { <<~SQL }, cg_id:, partition_key:)
         INSERT OR IGNORE INTO #{@offsets_table} (consumer_group_id, partition_key, last_position, claimed)
-        VALUES (#{db.literal(cg_id)}, #{db.literal(partition_key)},
-                (SELECT start_position FROM #{@consumer_groups_table} WHERE id = #{db.literal(cg_id)}), 0)
+        VALUES (:cg_id, :partition_key, (SELECT start_position FROM #{@consumer_groups_table} WHERE id = :cg_id), 0)
       SQL
 
-      offset_id = db[@offsets_table].where(consumer_group_id: cg_id, partition_key: partition_key).get(:id)
+      offset_id = select_first(static_statement(:offset_id) { <<~SQL }, cg_id:, partition_key:)[0]
+        SELECT id FROM #{@offsets_table} WHERE consumer_group_id = :cg_id AND partition_key = :partition_key
+      SQL
 
-      kp_ids.each do |kp_id|
-        db.run(<<~SQL)
-          INSERT OR IGNORE INTO #{@offset_key_pairs_table} (offset_id, key_pair_id)
-          VALUES (#{db.literal(offset_id)}, #{db.literal(kp_id)})
+      kp_ids.each do |key_pair_id|
+        update_rows(static_statement(:insert_offset_key_pair) { <<~SQL }, offset_id:, key_pair_id:)
+          INSERT OR IGNORE INTO #{@offset_key_pairs_table} (offset_id, key_pair_id) VALUES (:offset_id, :key_pair_id)
         SQL
       end
 
       if rule
-        db[@offsets_table].where(id: offset_id, next_position: nil)
-          .update(next_position: pending_position_sql(rule, "#{@offsets_table}.last_position"))
+        update_rows(static_statement([:mark_new_offset, rule.digest]) { <<~SQL }, offset_id:)
+          UPDATE #{@offsets_table}
+          SET next_position = #{pending_position_sql(rule, "#{@offsets_table}.last_position")}
+          WHERE id = :offset_id AND next_position IS NULL
+        SQL
       end
 
       offset_id
@@ -1837,10 +1839,11 @@ module Sourced
     def caught_up?(offset, selector, position)
       return false unless offset[:claimed].zero?
 
-      candidates, filter = selector_sql(selector, after: offset[:last_position], through: position - 1)
+      binds = {}
+      candidates, filter = selector_sql(selector, binds, after: offset[:last_position], through: position - 1)
       return true unless candidates
 
-      db.fetch(<<~SQL).first.nil?
+      select_first(statement(<<~SQL), binds).nil?
         SELECT 1 FROM (#{candidates}) pk
         JOIN #{@messages_table} m ON m.position = pk.position
         WHERE #{filter}
@@ -1896,16 +1899,40 @@ module Sourced
     # resolves.
     #
     # @param group_id [String]
-    # @param after [Integer, Sequel::SQL::Expression]
-    # @return [Sequel::LiteralString, Integer, Sequel::SQL::Expression]
+    # @param after [Integer]
+    # @return [Sequel::LiteralString]
     def next_position_after(group_id, after)
-      rule = @pending_rules[group_id]
+      Sequel.lit(next_position_sql(@pending_rules[group_id], db.literal(after)))
+    end
+
+    # {#next_position_after} as SQL, under +rule+ (the store's for the group,
+    # if it has one).
+    #
+    # @param rule [ClaimRule, nil]
+    # @param after [String] SQL for the position, ex. a placeholder
+    # @return [String]
+    def next_position_sql(rule, after)
       return after unless rule
 
-      after = db.literal(after)
-      Sequel.lit(<<~SQL.chomp)
+      <<~SQL.chomp
         CASE WHEN (SELECT claim_digest FROM #{@consumer_groups_table} cg WHERE cg.id = #{@offsets_table}.consumer_group_id) = #{db.literal(rule.digest)}
-        THEN #{db.literal(pending_position_sql(rule, after))} ELSE #{after} END
+        THEN #{pending_position_sql(rule, after)} ELSE #{after} END
+      SQL
+    end
+
+    # Move a claimed offset's cursor to +position+ and release it: what
+    # {#ack} and {#ack_and_delete} do. Nothing once the offset has moved on
+    # from +version+, or for a group that isn't registered.
+    #
+    # @return [Integer] offsets updated (0 or 1)
+    def advance_claimed_offset(group_id, offset_id:, version:, position:)
+      rule = @pending_rules[group_id]
+      update_rows(static_statement([:ack, rule&.digest]) { <<~SQL }, group_id:, offset_id:, version:, position:)
+        UPDATE #{@offsets_table}
+        SET last_position = :position, next_position = #{next_position_sql(rule, ':position')},
+            claimed = 0, claimed_at = NULL, claimed_by = NULL
+        WHERE id = :offset_id AND version = :version
+          AND consumer_group_id = (SELECT id FROM #{@consumer_groups_table} WHERE group_id = :group_id)
       SQL
     end
 
@@ -1953,35 +1980,31 @@ module Sourced
     # @param skip [Array<Integer>] offset ids not to claim
     # @return [Hash, nil] +{ offset_id:, partition_key:, last_position:, replay_until:, version: }+ or nil
     def find_and_claim_partition(cg_id, worker_id, skip: [])
-      skipped = skip.empty? ? '' : "AND id NOT IN (#{skip.map { |id| db.literal(id) }.join(', ')})"
-      offset = db.fetch(<<~SQL).first
+      # The skipped ids are one JSON array, so the statement is the same for any number.
+      binds = skip.empty? ? { cg_id: } : { cg_id:, skip: JSON.dump(skip) }
+      row = select_first(static_statement([:next_claimable_offset, skip.empty?]) { <<~SQL }, binds)
         SELECT id, partition_key, last_position, replay_until, version
         FROM #{@offsets_table}
-        WHERE consumer_group_id = #{db.literal(cg_id)}
+        WHERE consumer_group_id = :cg_id
           AND claimed = 0
           AND next_position IS NOT NULL
-          #{skipped}
+          #{'AND id NOT IN (SELECT value FROM json_each(:skip))' unless skip.empty?}
         ORDER BY next_position
         LIMIT 1
       SQL
 
-      return nil unless offset
+      return nil unless row
 
-      now = Time.now.iso8601
-      updated = db[@offsets_table]
-        .where(id: offset[:id], claimed: 0, version: offset[:version])
-        .update(claimed: 1, claimed_at: now, claimed_by: worker_id, version: offset[:version] + 1)
+      offset_id, partition_key, last_position, replay_until, version = row
+      updated = update_rows(static_statement(:claim_offset) { <<~SQL }, offset_id:, version:, now: Time.now.iso8601, worker_id:)
+        UPDATE #{@offsets_table} SET claimed = 1, claimed_at = :now, claimed_by = :worker_id, version = :version + 1
+        WHERE id = :offset_id AND claimed = 0 AND version = :version
+      SQL
 
       # Lost the race to a sibling worker between SELECT and UPDATE.
       return nil if updated == 0
 
-      {
-        offset_id: offset[:id],
-        partition_key: offset[:partition_key],
-        last_position: offset[:last_position],
-        replay_until: offset[:replay_until],
-        version: offset[:version] + 1
-      }
+      { offset_id:, partition_key:, last_position:, replay_until:, version: version + 1 }
     end
 
     # A claim selector's partition keys: one offset per tuple of their values.
@@ -2007,25 +2030,27 @@ module Sourced
     # @param through [Integer, nil] inclusive
     # @return [Array<PositionedMessage>]
     def select_messages(selector, after: nil, through: nil, limit: nil, order: :asc, key_pair_index: nil)
-      sql = messages_sql(selector, after:, through:, limit:, order:, key_pair_index:)
+      binds = {}
+      sql = messages_sql(selector, binds, after:, through:, limit:, order:, key_pair_index:)
       return Plumb::BLANK_ARRAY unless sql
 
-      db.fetch(sql).map { |row| deserialize(row) }
+      select_rows(statement(sql), binds).map { |row| deserialize_values(*row) }
     end
 
-    # The query {#select_messages} runs, or nil when the selector can select nothing.
-    def messages_sql(selector, after: nil, through: nil, limit: nil, order: :asc, key_pair_index: nil)
-      candidates, filter = selector_sql(selector, after:, through:, key_pair_index:, limit:, order:)
+    # The query {#select_messages} runs, or nil when the selector can select
+    # nothing. Adds its values to +binds+.
+    def messages_sql(selector, binds, after: nil, through: nil, limit: nil, order: :asc, key_pair_index: nil)
+      candidates, filter = selector_sql(selector, binds, after:, through:, key_pair_index:, limit:, order:)
       return unless candidates
 
       sql = <<~SQL
-        SELECT m.position, m.message_id, m.message_type, m.causation_id, m.correlation_id, m.payload, m.metadata, m.tags, m.created_at
+        SELECT #{MESSAGE_COLUMNS}
         FROM #{@messages_table} m
         WHERE m.position IN (#{candidates})
           AND (#{filter})
         ORDER BY m.position #{order == :desc ? 'DESC' : 'ASC'}
       SQL
-      sql += " LIMIT #{db.literal(limit)}" if limit
+      sql += " LIMIT #{bind(binds, limit)}" if limit
       sql
     end
 
@@ -2039,11 +2064,16 @@ module Sourced
     # parts' come from the message_type index and are their matches, so they
     # take +limit+.
     #
+    # Values (key pair ids, positions, the limit) are placeholders, added to
+    # +binds+ (see {#bind}): the SQL is the same for every read of the same
+    # shape, so it's prepared once. Types and key names are part of the SQL.
+    #
+    # @param binds [Hash{Symbol => Object}]
     # @param key_pair_index [Hash{Array(String, String) => Integer}, nil] ids by
     #   [name, value]; looked up when nil
     # @return [Array(String, String), nil] candidates and condition, or nil when
     #   the selector can select nothing
-    def selector_sql(selector, after: nil, through: nil, key_pair_index: nil, limit: nil, order: :asc)
+    def selector_sql(selector, binds, after: nil, through: nil, key_pair_index: nil, limit: nil, order: :asc)
       key_pair_index ||= key_pair_index_for(selector)
       candidates = []
       conditions = []
@@ -2054,10 +2084,10 @@ module Sourced
         if part.keys.empty?
           sql = <<~SQL
             SELECT position FROM #{@messages_table}
-            WHERE message_type IN (#{types_list})#{position_range_sql('position', after, through)}
+            WHERE message_type IN (#{types_list})#{position_range_sql('position', after, through, binds)}
           SQL
           if limit
-            sql = "SELECT position FROM (#{sql} ORDER BY position #{order == :desc ? 'DESC' : 'ASC'} LIMIT #{db.literal(limit)})"
+            sql = "SELECT position FROM (#{sql} ORDER BY position #{order == :desc ? 'DESC' : 'ASC'} LIMIT #{bind(binds, limit)})"
           end
           candidates << sql
           conditions << "m.message_type IN (#{types_list})"
@@ -2067,12 +2097,12 @@ module Sourced
         kp_ids = part.values.filter_map { |name, value| key_pair_index[[name.to_s, value]] }
         next if kp_ids.empty?
 
-        kp_ids_list = kp_ids.map { |id| db.literal(id) }.join(', ')
+        kp_ids_list = kp_ids.map { |id| bind(binds, id) }.join(', ')
         candidates << <<~SQL
           SELECT message_position AS position FROM #{@message_key_pairs_table}
-          WHERE key_pair_id IN (#{kp_ids_list})#{position_range_sql('message_position', after, through)}
+          WHERE key_pair_id IN (#{kp_ids_list})#{position_range_sql('message_position', after, through, binds)}
         SQL
-        conditions << partition_filter_sql(kp_ids, part.keys, part.type_names, own_candidates: selector.parts.size == 1)
+        conditions << partition_filter_sql(kp_ids_list, part.keys, part.type_names, own_candidates: selector.parts.size == 1)
       end
 
       return nil if candidates.empty?
@@ -2080,11 +2110,28 @@ module Sourced
       [candidates.join(' UNION ALL '), conditions.map { |c| "(#{c})" }.join(' OR ')]
     end
 
+    # Add +value+ to +binds+ under the next free name.
+    #
+    # @return [String] its placeholder, ex. +":b0"+
+    def bind(binds, value)
+      name = :"b#{binds.size}"
+      binds[name] = value
+      ":#{name}"
+    end
+
+    # +sql+ with its placeholders replaced by the literals of +binds+' values
+    # (quoted strings left as they are), ex. for +EXPLAIN QUERY PLAN+.
+    #
+    # @return [String]
+    def inline_binds(sql, binds)
+      sql.gsub(/'(?:[^']|'')*'|:(\w+)/) { Regexp.last_match(1) ? db.literal(binds.fetch(Regexp.last_match(1).to_sym)) : Regexp.last_match(0) }
+    end
+
     # @return [String] an AND clause bounding +column+, or an empty string
-    def position_range_sql(column, after, through)
+    def position_range_sql(column, after, through, binds)
       sql = +''
-      sql << " AND #{column} > #{db.literal(after)}" if after
-      sql << " AND #{column} <= #{db.literal(through)}" if through
+      sql << " AND #{column} > #{bind(binds, after)}" if after
+      sql << " AND #{column} <= #{bind(binds, through)}" if through
       sql
     end
 
@@ -2095,9 +2142,10 @@ module Sourced
       pairs = selector.parts.flat_map { |p| p.values.map { |name, value| [name.to_s, value] } }.uniq
       return {} if pairs.empty?
 
-      or_clauses = pairs.map { |n, v| "(name = #{db.literal(n)} AND value = #{db.literal(v)})" }
-      db.fetch("SELECT id, name, value FROM #{@key_pairs_table} WHERE #{or_clauses.join(' OR ')}")
-        .to_h { |r| [[r[:name], r[:value]], r[:id]] }
+      binds = {}
+      or_clauses = pairs.map { |n, v| "(name = #{bind(binds, n)} AND value = #{bind(binds, v)})" }
+      select_rows(statement("SELECT id, name, value FROM #{@key_pairs_table} WHERE #{or_clauses.join(' OR ')}"), binds)
+        .to_h { |id, name, value| [[name, value], id] }
     end
 
     # A keyed part's condition, over candidate messages +m+: the message
@@ -2106,10 +2154,9 @@ module Sourced
     # were resolved). With +own_candidates+ (every candidate is the part's, so
     # carries one of its key_pairs) the first half is left out.
     #
-    # @param key_pair_ids [Array<Integer>] the part's key_pairs that exist
+    # @param kp_ids_list [String] SQL for the part's key_pairs that exist
     # @param attr_names [Array<Symbol, String>] all the part's keys
-    def partition_filter_sql(key_pair_ids, attr_names, handled_types, own_candidates: false)
-      kp_ids_list = key_pair_ids.map { |id| db.literal(id) }.join(', ')
+    def partition_filter_sql(kp_ids_list, attr_names, handled_types, own_candidates: false)
       names_list = attr_names.map { |n| db.literal(n.to_s) }.join(', ')
       types_list = handled_types.map { |t| db.literal(t) }.join(', ')
       carries = own_candidates ? '' : <<~SQL
@@ -2140,7 +2187,8 @@ module Sourced
     # @raise [Selector::UnboundKeyError] for a selector with unbound keys
     def check_conflicts(guard)
       guard.selector.bound!
-      candidates, filter = selector_sql(guard.selector, after: guard.last_position)
+      binds = {}
+      candidates, filter = selector_sql(guard.selector, binds, after: guard.last_position)
       return false unless candidates
 
       # Joined rather than IN, so the scan stops at the first match instead of
@@ -2151,7 +2199,7 @@ module Sourced
         WHERE #{filter}
         LIMIT 1
       SQL
-      !db.fetch(sql).first.nil?
+      !select_first(statement(sql), binds).nil?
     end
 
     # Deserialize a database row into a {PositionedMessage}.
@@ -2163,20 +2211,139 @@ module Sourced
     # @raise [Sourced::Message::UnknownMessageError] if the row's message type isn't registered
     # @raise [MessageCodec::DecodeError] if the stored message no longer satisfies its schema
     def deserialize(row)
+      deserialize_values(
+        row[:position], row[:message_id], row[:message_type], row[:causation_id], row[:correlation_id],
+        row[:payload], row[:metadata], row[:tags], row[:created_at]
+      )
+    end
+
+    # {#deserialize} for a row of {MESSAGE_COLUMNS}' values, in order.
+    def deserialize_values(position, message_id, message_type, causation_id, correlation_id, payload, metadata, tags, created_at)
       # Compacted: a NULL column is an absent attribute, which the message defaults,
       # not a nil the decoder would reject.
       msg = message_codec.decode({
-        id: row[:message_id],
-        type: row[:message_type],
-        causation_id: row[:causation_id],
-        correlation_id: row[:correlation_id],
-        created_at: row[:created_at],
-        metadata: row[:metadata] ? JSON.parse(row[:metadata]) : nil,
-        tags: row[:tags] ? JSON.parse(row[:tags]) : nil,
-        payload: JSON.parse(row[:payload])
+        id: message_id,
+        type: message_type,
+        causation_id: causation_id,
+        correlation_id: correlation_id,
+        created_at: created_at,
+        metadata: metadata ? JSON.parse(metadata) : nil,
+        tags: tags ? JSON.parse(tags) : nil,
+        payload: JSON.parse(payload)
       }.compact)
 
-      PositionedMessage.new(msg, row[:position])
+      PositionedMessage.new(msg, position)
+    end
+
+    # The name +sql+ runs under as a prepared statement: registered with the
+    # database on first use (named by the store's prefix and the SQL's digest,
+    # as the database may be shared), prepared by Sequel's SQLite adapter once
+    # per connection and reused, with its +:name+ placeholders bound on each
+    # execution. Sequel closes a connection's statements on DDL and when it
+    # disconnects.
+    #
+    # Registered as a {PreparedSQL}: Sequel's +Dataset#prepare+ takes datasets,
+    # not literal SQL with named placeholders.
+    #
+    # Called holding @statements_lock.
+    #
+    # @param sql [String] with +:name+ placeholders for its values
+    # @return [Symbol]
+    def prepare(sql)
+      @statements[sql] ||= begin
+        name = :"#{@prefix}_#{Digest::SHA256.hexdigest(sql)[0, 24]}"
+        db.set_prepared_statement(name, PreparedSQL.new(prepared_sql: sql))
+        name
+      end
+    end
+
+    # A statement for SQL built per call (shaped by a selector): {#prepare}d
+    # while the store holds fewer than {STATEMENTS_LIMIT}, else +sql+ itself,
+    # which runs unprepared.
+    #
+    # @param sql [String] with +:name+ placeholders for its values
+    # @return [Symbol, String]
+    def statement(sql)
+      warn = false
+      prepared = @statements_lock.synchronize do
+        next prepare(sql) if @statements.size < STATEMENTS_LIMIT || @statements.key?(sql)
+
+        warn = !@statements_limit_warned
+        @statements_limit_warned = true
+        nil
+      end
+      logger.warn "Sourced::Store: #{STATEMENTS_LIMIT} statements prepared; running the rest unprepared" if warn
+      prepared || sql
+    end
+
+    # The {#prepare}d statement for SQL built once, by +key+: for statements
+    # whose text depends only on the store (its tables) and +key+. A bounded
+    # set, so never past {STATEMENTS_LIMIT}.
+    #
+    # The SQL is built outside the lock, so the lock is held only while the
+    # caches are read or written.
+    #
+    # @yieldreturn [String]
+    # @return [Symbol]
+    def static_statement(key)
+      @statements_lock.synchronize { @static_statements[key] } || begin
+        sql = yield.freeze
+        @statements_lock.synchronize { @static_statements[key] ||= prepare(sql) }
+      end
+    end
+
+    # Rows a SELECT returns, as Arrays of column values, without type
+    # conversion. Its statement is reset after the read, also when the read
+    # raises (ex. a busy error, or its task stopped in the busy handler's
+    # wait): resetting ends its implicit read transaction, which a cached
+    # statement left mid-step keeps, blocking checkpoints, until it next runs.
+    #
+    # @param stmt [Symbol, String] a statement's name, or SQL that runs
+    #   unprepared (see {#statement})
+    # @param binds [Hash{Symbol => Object}] values by placeholder name
+    # @return [Array<Array>]
+    def select_rows(stmt, binds = {})
+      rows = nil
+      db.execute(stmt, arguments: binds) do |result|
+        rows = result.to_a
+      ensure
+        result.reset
+      end
+      rows
+    end
+
+    # @return [Array, nil] the first row of {#select_rows}
+    def select_first(stmt, binds = {}) = select_rows(stmt, binds).first
+
+    # Run an UPDATE, DELETE or INSERT (see {#select_rows}), in its turn among
+    # the database's writes.
+    #
+    # @return [Integer] rows changed
+    def update_rows(stmt, binds) = db.execute_dui(stmt, arguments: binds)
+
+    # Run an INSERT (see {#select_rows}), in its turn among the database's
+    # writes.
+    #
+    # @return [Integer] the inserted row's id
+    def insert_row(stmt, binds) = db.execute_insert(stmt, arguments: binds)
+
+    # The id of the key pair +name+ = +value+, or nil when there's none.
+    #
+    # @return [Integer, nil]
+    def find_key_pair_id(name, value)
+      select_first(static_statement(:key_pair_id) { <<~SQL }, name:, value:)&.first
+        SELECT id FROM #{@key_pairs_table} WHERE name = :name AND value = :value
+      SQL
+    end
+
+    # The id of the key pair +name+ = +value+, inserted if it's new. Inside a
+    # write transaction, so no other writer inserts it in between.
+    #
+    # @return [Integer]
+    def key_pair_id(name, value)
+      find_key_pair_id(name, value) || insert_row(static_statement(:insert_key_pair) { <<~SQL }, name:, value:)
+        INSERT INTO #{@key_pairs_table} (name, value) VALUES (:name, :value)
+      SQL
     end
   end
 end
