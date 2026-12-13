@@ -279,6 +279,19 @@ RSpec.describe 'Sourced::Machine state payloads' do
       end
     end
 
+    it 'holds declared data events to every partition key' do
+      loose = Sourced::Event.define("machine_state_payloads_test.loose_#{SecureRandom.hex(4)}") { attribute :note, String }
+      machine = build do
+        go = Command(:go)
+        gone = State(:gone)
+        initial { command(go => gone | loose) { |_context, _cmd| event gone } }
+        final gone
+      end
+
+      expect(machine.produced_messages).to eq([loose])
+      expect { machine.validate! }.to raise_error(Sourced::Machine::DefinitionError, /output .* must declare order_id/)
+    end
+
     it 'refuses a command among the outputs' do
       expect do
         build do

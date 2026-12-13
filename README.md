@@ -961,7 +961,7 @@ A handler declares what it appends, as a [Decider](#decider)'s command does: sta
 | `command Cmd => A | B | nil do … end` | required | what the block appends, or nothing |
 | `command Cmd do … end` | required | nothing (same as `=> nil`): validate, raise to reject |
 
-Outputs can be unions (`A | Noted | nil`, `nil` last) or Arrays (`[:a, :b, Noted, nil]`). Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, else `Sourced::Machine::InvalidEventError`: one declaring only some would be read into every partition sharing them. Dispatched messages aren't checked, since they're for other reactors' partitions.
+Outputs can be unions (`A | Noted | nil`, `nil` last) or Arrays (`[:a, :b, Noted, nil]`). Partition keys are filled in on every event a machine emits and every message it dispatches. An event it appends must declare every partition key, as a reference: one declaring only some would be read into every partition sharing them. `validate!` checks the data events handlers declare (`Machine.produced_messages`, as a Decider's outputs), raising `Sourced::Machine::DefinitionError`; appending one with another partition's value raises `Sourced::Machine::InvalidEventError`. Dispatched messages aren't checked, since they're for other reactors' partitions.
 
 How it runs:
 

@@ -1451,6 +1451,16 @@ module Sourced
         all_nodes.flat_map { |node| node.ons.keys }.uniq
       end
 
+      # The data events declared by handlers (+command+, +on+ and
+      # +children_done+, parts' included): like a {Decider}'s outputs, held
+      # to every partition key by {PartitionSchema.check!}.
+      # @return [Array<Class>]
+      def produced_messages
+        all_nodes.flat_map do |node|
+          (node.commands.values + node.ons.values + node.children_joins.map(&:definition)).flat_map(&:outputs)
+        end.uniq
+      end
+
       # Claimed: commands and +on+ events to decide, transitions to run entry
       # and exit actions for, children's starts and finishes (which joins
       # decide on), and any events with a +reaction+.
