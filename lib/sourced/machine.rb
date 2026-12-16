@@ -409,10 +409,21 @@ module Sourced
     # one at most per decision) and the data events (+outputs+). +nil+ among
     # the targets means it may append nothing. +starts+ are the children it
     # may start, +nil+ among them meaning starting any is optional.
-    CommandDef = Data.define(:command_class, :targets, :outputs, :block, :starts, :state_targets) do
-      def initialize(targets:, starts: NONE, outputs: NONE, **)
-        super(targets:, starts:, outputs:, state_targets: targets.compact.freeze, **)
+    #
+    # A command's +guard+ (+if:+), when it has one, is a +#call(machine)+,
+    # +machine+ the configuration: the state accepts the command only where
+    # it passes. It sees no context, so a {Configuration} built from paths
+    # alone answers {Configuration#available_commands} as the machine does.
+    # +guard_label+ names it for rendering.
+    CommandDef = Data.define(:command_class, :targets, :outputs, :block, :starts, :state_targets, :guard, :guard_label) do
+      def initialize(targets:, starts: NONE, outputs: NONE, guard: nil, guard_label: nil, **)
+        super(targets:, starts:, outputs:, state_targets: targets.compact.freeze, guard:, guard_label:, **)
       end
+
+      def guarded? = !guard.nil?
+      # Whether its state accepts the command where the machine is.
+      # @param machine [Configuration] the configuration
+      def available?(machine) = guard.nil? || guard.call(machine)
 
       # Without a block, moves to its only output, a state.
       def auto? = block.nil? && outputs.empty? && targets.size == 1 && !targets.first.nil?
@@ -660,8 +671,18 @@ module Sourced
       # +starts:+ declares the children the handler may start with
       # {Machine#start}: a machine, or a union of them (+A | B+, +A | nil+).
       # Without a block, +starts: A+ starts one +A+ from the command's payload.
-      def command(declaration = nil, starts: nil, **arrow, &block)
-        definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, starts:)
+      #
+      # +if:+ makes the state accept the command only where the guard
+      # passes: a +#call(machine)+, +machine+ the configuration (no
+      # context, so {Configuration#available_commands} answers it from
+      # paths alone). Where it fails, the state doesn't accept the command:
+      # an ancestor accepting it handles it, or it's refused. +label:+
+      # names the guard in charts.
+      #
+      #   command RefetchLink => Fetching, if: ->(machine) { machine.in?(Settled) }, label: 'settled?'
+      def command(declaration = nil, starts: nil, if: nil, label: nil, **arrow, &block)
+        definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, starts:,
+                                                                                                     guard: binding.local_variable_get(:if), label:)
         if @node.commands.key?(definition.command_class)
           raise DefinitionError, "#{@machine}: #{@node.label} accepts #{definition.command_class} twice"
         end
@@ -677,6 +698,9 @@ module Sourced
       # @overload on(event_class => outputs, &block)
       # @overload on(event_class, &block) appends nothing
       def on(declaration = nil, starts: nil, **arrow, &block)
+        if arrow.key?(:if) || arrow.key?(:label)
+          raise DefinitionError, "#{@machine}: on takes no if: (a command's guard is for what the machine offers); decide in its block"
+        end
         definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, what: 'on', starts:)
         event_class = definition.command_class
         case event_class
@@ -1010,7 +1034,9 @@ module Sourced
       #
       # @return [Set<Class>]
       def available_commands
-        commands = @runtime.active_nodes.flat_map { |node| node.commands.keys }
+        commands = @runtime.active_nodes.flat_map do |node|
+          node.commands.each_value.select { it.available?(self) }.map(&:command_class)
+        end
         commands << @machine::Stop if @machine.stop_state && !@runtime.current_node(@runtime.root).initial? && !final?
         commands.to_set.freeze
       end
@@ -2166,7 +2192,9 @@ module Sourced
 
       deciding do
         handlers.each do |node|
-          run_handler(node, node.commands.fetch(command.to_message.class), command) if @runtime.active_node?(node)
+          definition = node.commands.fetch(command.to_message.class)
+          # An earlier handler may have left the node, or moved where its guard reads.
+          run_handler(node, definition, command) if @runtime.active_node?(node) && definition.available?(machine)
         end
         append_eventless
       end
@@ -2328,8 +2356,12 @@ module Sourced
 
     # The deepest active states accepting +message+, in definition order.
     # @param kind [Symbol] +:commands+ or +:ons+
+    # A command's guard, where it has one, must pass ({CommandDef#available?}).
     def handlers_for(message, kind = :commands)
-      accepting = @runtime.active_nodes.select { |node| node.public_send(kind).key?(message.to_message.class) }
+      accepting = @runtime.active_nodes.select do |node|
+        definition = node.public_send(kind)[message.to_message.class]
+        definition && (kind != :commands || definition.available?(machine))
+      end
       accepting.reject { |node| accepting.any? { |other| other.descendant_of?(node) } }
     end
 

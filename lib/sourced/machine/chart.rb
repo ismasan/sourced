@@ -173,8 +173,9 @@ module Sourced
           outputs: definition.outputs.map(&:type),
           optional: definition.optional?,
           auto: definition.auto?,
+          guard: definition.guard_label,
           **starts(definition)
-        }
+        }.compact
       end
 
       # The children a handler may start, by +group_id+; +starts_optional+

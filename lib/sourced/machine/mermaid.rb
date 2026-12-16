@@ -80,6 +80,7 @@ module Sourced
       # timer, once per timer.
       def command(node, definition)
         label = short_name(definition.command_class)
+        label = "#{label} [#{definition.guard_label}]" if definition.guarded?
         timers = node.afters.select { it.commands.include?(definition.command_class) }
         return handler(node, definition, label) if timers.empty? || definition.state_targets.empty?
 

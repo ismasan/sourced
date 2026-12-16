@@ -263,6 +263,29 @@ module Sourced
         members
       end
 
+      # A command's +if:+ and +label:+, as {CommandDef} keeps them: a
+      # +#call(machine)+, the configuration alone.
+      def __command_guard(command_class, guard, label)
+        unless guard.nil? || (guard in GuardInterface and !(guard in Symbol) and __takes_one?(guard))
+          raise DefinitionError, "#{self}: #{command_class}: if: takes a #call(machine), the configuration " \
+                                 "(a command's guard sees no context), got #{guard.inspect}"
+        end
+        unless label in nil | String | Symbol
+          raise DefinitionError, "#{self}: #{command_class}: label: takes a String or a Symbol, got #{label.inspect}"
+        end
+        raise DefinitionError, "#{self}: #{command_class}: label: names a guard, and there's no if:" if label && guard.nil?
+        return {} unless guard
+
+        { guard:, guard_label: (label || Eventless.label_for(guard)).to_s }
+      end
+
+      def __takes_one?(guard)
+        arity = guard.is_a?(Proc) ? guard.arity : guard.method(:call).arity
+        return true if guard.is_a?(Proc) && !guard.lambda?
+
+        arity == 1 || arity.between?(-2, -1)
+      end
+
       # An +always+ or +done+ of +node+, after +declared+ (its siblings so far).
       def __eventless(node, kind, target, guard, label, declared)
         unless guard in nil | Symbol | GuardInterface and __takes_two?(guard)
@@ -331,7 +354,7 @@ module Sourced
       # states and data events, +nil+ for "may append nothing"; no arrow is
       # +Input => nil+.
       # @param what [String] the macro declaring it, for errors: +command+ or +on+
-      def __command_definition(declaration, block, what: 'command', starts: nil)
+      def __command_definition(declaration, block, what: 'command', starts: nil, guard: nil, label: nil)
         declared, members =
           case declaration
           in Hash if declaration.size == 1
@@ -350,7 +373,7 @@ module Sourced
                 'needs a block to choose what to append'
         end
 
-        CommandDef.new(command_class:, targets:, outputs:, block:, starts:)
+        CommandDef.new(command_class:, targets:, outputs:, block:, starts:, **__command_guard(command_class, guard, label))
       end
 
       # States (and +nil+) apart from data events.
