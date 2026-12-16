@@ -1092,6 +1092,8 @@ in OrderMachine::Placed then render_placed
 end
 ```
 
+`in?` takes one too: `order.machine.in?(Settled)`, as a command's guard would ask.
+
 A region that isn't active doesn't match. Region names are unique within a machine, but a part's own regions are named in the part, so two active regions can share a name, ex. a part mounted twice: a pattern naming it raises `Sourced::Machine::AmbiguousRegionError` (match by path, with `in?(path)`). State classes still match their events as classes do (`OrderMachine::Placed === event`).
 
 `OrderMachine.at(paths, context, **partition_values)` is an instance at the given paths, on the given context, to decide commands against a configuration stored as paths without loading the machine's history. Handlers run as they do on any instance: keep the paths it moves to and its context, and the events it returns if you want them.
@@ -1201,7 +1203,7 @@ A child is only woken by messages carrying all of its partition keys: its own ev
 
 #### Machine parts
 
-A big machine's chart can be split into **parts**: `Sourced::Machine::Part` classes that each hold a piece of one machine's chart (its *owner*). A part runs as part of its owner: in its partition, decided with it under one guard, on its domain context. Unlike a child machine, a part isn't a reactor: it's never registered, instantiated or run on its own.
+A big machine's chart can be split into **parts**: `Sourced::Machine::Part` classes that each hold a piece of one machine's chart (its *owner*). A part runs as part of its owner: in its partition, decided with it under one guard, on its domain context. Unlike a child machine, a part isn't a reactor: it's never registered, instantiated or run on its own. `chart_owner` names the machine whose chart a definition is: a machine itself, a part its owner (`OrderMachine::Delivery.chart_owner # => OrderMachine`).
 
 **A region** can be a part, starting at its `initial` position each time the state is entered:
 
