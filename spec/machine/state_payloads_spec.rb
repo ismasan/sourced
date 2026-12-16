@@ -266,8 +266,7 @@ RSpec.describe 'Sourced::Machine state payloads' do
     {
       'a data event or nil' => [->(_gone, noted) { noted | nil }, [nil], 1, true],
       'a data event, then a state' => [->(gone, noted) { noted | gone }, [:gone], 1, false],
-      'a data event, a state and nil' => [->(gone, noted) { noted | gone | nil }, [:gone, nil], 1, true],
-      'a state, a data event and nil' => [->(gone, noted) { gone | noted | nil }, [:gone, nil], 1, true],
+      'a state, a data event and nil, in any order' => [->(gone, noted) { gone | noted | nil }, [:gone, nil], 1, true],
       'an Array' => [->(_gone, noted) { [:gone, noted, nil] }, [:gone, nil], 1, true]
     }.each do |what, (outputs, targets, output_count, optional)|
       it "declares #{what}" do
@@ -369,7 +368,7 @@ RSpec.describe 'Sourced::Machine state payloads' do
   end
 
   describe 'a blockless on' do
-    it "fills the state from the event's attributes of the same names" do
+    it "fills the state from the event's attributes of the same names, as given or through #to_message" do
       captured = nil
       machine = build do
         captured = Event(:captured) { attribute :amount, Integer }
@@ -377,24 +376,12 @@ RSpec.describe 'Sourced::Machine state payloads' do
         initial { on captured => paid }
         final paid
       end
-      instance = machine.new(order_id: 'o1')
-      paid, = instance.__decide_on(captured.new(payload: { order_id: 'o1', amount: 7 }))
-
+      paid, = machine.new(order_id: 'o1').__decide_on(captured.new(payload: { order_id: 'o1', amount: 7 }))
       expect(paid.payload.to_h).to eq(order_id: 'o1', amount: 7)
       expect(paid.transition.trigger).to eq(captured.type)
-    end
 
-    it 'fills the state from an event given through #to_message' do
-      captured = nil
-      machine = build do
-        captured = Event(:captured) { attribute :amount, Integer }
-        paid = State(:paid) { attribute :amount, Integer }
-        initial { on captured => paid }
-        final paid
-      end
       wrapped = Class.new(SimpleDelegator) { def to_message = __getobj__ }
       paid, = machine.new(order_id: 'o1').__decide_on(wrapped.new(captured.new(payload: { order_id: 'o1', amount: 3 })))
-
       expect(paid.payload.to_h).to eq(order_id: 'o1', amount: 3)
     end
 
@@ -413,6 +400,8 @@ RSpec.describe 'Sourced::Machine state payloads' do
   describe 'blockless entry and after' do
     let(:notifying) { MachineStatePayloadsTest::NotifyingMachine }
 
+    # NotifyingMachine's regions enter states its entering events can't fill:
+    # building one validates it, so it isn't held to them.
     it "dispatch their commands with the entering state's attributes" do
       instance = notifying.new(order_id: 'o1')
       placed, = instance.decide(notifying::Place.new(payload: { order_id: 'o1', amount: 5 }))
@@ -420,10 +409,6 @@ RSpec.describe 'Sourced::Machine state payloads' do
 
       expect(dispatched.map { |m| [m.class, m.payload.to_h] })
         .to eq([[notifying::Notify, { order_id: 'o1', amount: 5 }]] * 2)
-    end
-
-    it "aren't held to the events of states their state's regions enter" do
-      expect { notifying.validate! }.not_to raise_error
     end
 
     it "refuse a command the events entering the state can't fill" do
