@@ -38,8 +38,9 @@ module MachineMountsTest
       evolve(added) { |order, evt| order.card = evt.payload.card }
 
       initial do
-        command start => :authorizing do |_order, cmd|
+        command start => [:authorizing, added] do |_order, cmd|
           event added, card: cmd.payload.card
+          event :authorizing
         end
       end
 
@@ -80,8 +81,9 @@ module MachineMountsTest
       evolve(PaymentInfoAdded) { |order, evt| order.card = evt.payload.card }
 
       initial do
-        command StartPayment => Authorizing do |_order, cmd|
+        command StartPayment => Authorizing | PaymentInfoAdded do |_order, cmd|
           event PaymentInfoAdded, card: cmd.payload.card
+          event Authorizing
         end
       end
 
@@ -130,8 +132,9 @@ module MachineMountsTest
       command CancelOrder => Cancelled
       region :payment do
         initial do
-          command StartPayment => Authorizing do |_order, cmd|
+          command StartPayment => Authorizing | PaymentInfoAdded do |_order, cmd|
             event PaymentInfoAdded, card: cmd.payload.card
+            event Authorizing
           end
         end
 
@@ -265,7 +268,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
   # A fresh instance of +machine+ that has decided +commands+, in order.
   def decided(machine, *commands) = machine.new(order_id: 'o1').tap { |m| commands.each { |cmd| m.decide(cmd) } }
 
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
 
   # Expected transitions, as [trigger, { from:, to:, … }] pairs.
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, order_id: 'o1') })
@@ -361,7 +364,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
 
     it "types the part's messages and states under the owner's prefix" do
       expect(pay::StartPayment.type).to eq('machine_mounts_test.mounted_order.payment.start_payment')
-      expect(authorizing.type).to eq('machine_mounts_test.mounted_order.runtime.payment.authorizing')
+      expect(authorizing.type).to eq('machine_mounts_test.mounted_order.payment.authorizing')
       expect(machine.transition_classes).to include(authorizing, pay::Captured, pay::Expired)
     end
   end
@@ -403,7 +406,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
 
       events = instance.decide(msg(pay::StartPayment, card: 'bal'))
       expect(events.map(&:class)).to eq([pay::PaymentInfoAdded, authorizing])
-      expect(events.last.payload.target).to eq('placed.balance.shipped.payment.authorizing')
+      expect(events.last.transition.target).to eq('placed.balance.shipped.payment.authorizing')
       expect(instance.machine.in?('placed.deposit.authorizing')).to be(true)
       expect(instance.machine.in?(:payment, authorizing)).to be(true)
       expect(instance.machine.entered_by(:payment)).to equal(events.last)
@@ -439,9 +442,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
       instance = decided(machine, msg(MM::PlaceOrder))
       events = instance.decide(msg(lines::AddLine, line_id: 'l1'))
 
-      expect(summary(events)).to eq(summary([MM::LineMachine::Started.new(payload: {
-        order_id: 'o1', line_id: 'l1', input: {}, trigger: 'start', source: 'initial', target: 'added', exited: [], entered: %w[added]
-      })]))
+      expect(summary(events)).to eq(summary([started(MM::LineMachine, to: 'added', order_id: 'o1', line_id: 'l1', input: {})]))
       expect(instance.machine.children(MM::LineMachine).map(&:keys)).to eq([{ line_id: 'l1' }])
       expect(instance.machine.children(MM::LineMachine).map(&:state)).to eq([MM::LineMachine::Added])
       expect(machine.handled_messages).to include(MM::LineMachine::Started, MM::LineMachine::Finished)
@@ -499,7 +500,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
 
       expect(commands.map(&:name)).to include(pay::StartPayment.name, pay::Capture.name)
       expect(commands.find { |n| n.name == pay::StartPayment.name }.produces)
-        .to contain_exactly(pay::Authorizing.type)
+        .to contain_exactly(pay::Authorizing.type, pay::PaymentInfoAdded.type)
       expect(automations).to include('actions(placed.payment.authorizing)')
     end
   end
@@ -598,7 +599,7 @@ RSpec.describe 'Sourced::Machine region mounts' do
         initial { command MachineMountsTest::Ship => :checking }
         state :checking do
           start(MachineMountsTest::CheckMachine) do
-            payload { |_order, state| { check_id: state.payload.target } }
+            payload { |_order, state| { check_id: state.transition.target } }
             on_done MachineMountsTest::CheckMachine::Passed => :checked
           end
         end

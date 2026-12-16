@@ -132,8 +132,9 @@ module MachineAcceptanceHoliday
     evolve(ItineraryReady) { |trip, evt| trip.hold_until = evt.created_at + HOLD_SECONDS }
 
     initial do
-      command StartBooking => BookingStarted do |_trip, cmd|
+      command StartBooking => BookingStarted | TripPlanned do |_trip, cmd|
         event TripPlanned, cmd.payload.to_h.slice(:destination, :depart_on, :nights, :travellers)
+        event BookingStarted
       end
     end
 
@@ -142,11 +143,11 @@ module MachineAcceptanceHoliday
 
       region :flight do
         initial do
-          command(ChooseFlight => FlightChosen) { |_trip, cmd| event FlightSelected, flight: cmd.payload.flight }
+          command(ChooseFlight => FlightChosen | FlightSelected) { |_trip, cmd| event FlightSelected, flight: cmd.payload.flight; event FlightChosen }
         end
 
         state FlightChosen do
-          command(ChooseFlight => FlightChosen) { |_trip, cmd| event FlightSelected, flight: cmd.payload.flight }
+          command(ChooseFlight => FlightChosen | FlightSelected) { |_trip, cmd| event FlightSelected, flight: cmd.payload.flight; event FlightChosen }
           command ConfirmFlight => FlightConfirmed
         end
 
@@ -155,22 +156,22 @@ module MachineAcceptanceHoliday
 
       region :hotel do
         initial do
-          command(ChooseHotel => HotelChosen) { |_trip, cmd| event HotelSelected, hotel: cmd.payload.hotel }
+          command(ChooseHotel => HotelChosen | HotelSelected) { |_trip, cmd| event HotelSelected, hotel: cmd.payload.hotel; event HotelChosen }
         end
 
         state HotelChosen do
-          command(ChooseHotel => HotelChosen) { |_trip, cmd| event HotelSelected, hotel: cmd.payload.hotel }
+          command(ChooseHotel => HotelChosen | HotelSelected) { |_trip, cmd| event HotelSelected, hotel: cmd.payload.hotel; event HotelChosen }
 
           region :room do
             initial do
-              command(ChooseRoom => RoomChosen) { |_trip, cmd| event RoomSelected, room: cmd.payload.room }
+              command(ChooseRoom => RoomChosen | RoomSelected) { |_trip, cmd| event RoomSelected, room: cmd.payload.room; event RoomChosen }
             end
             final RoomChosen
           end
 
           region :board do
             initial do
-              command(ChooseBoard => BoardChosen) { |_trip, cmd| event BoardSelected, board: cmd.payload.board }
+              command(ChooseBoard => BoardChosen | BoardSelected) { |_trip, cmd| event BoardSelected, board: cmd.payload.board; event BoardChosen }
             end
             final BoardChosen
           end
@@ -183,7 +184,7 @@ module MachineAcceptanceHoliday
 
       region :extras do
         initial do
-          command ToggleExtra do |trip, cmd|
+          command ToggleExtra => ExtraAdded | ExtraRemoved do |trip, cmd|
             extra = cmd.payload.extra
             event(trip.extras.include?(extra) ? ExtraRemoved : ExtraAdded, extra:)
           end
@@ -202,13 +203,13 @@ module MachineAcceptanceHoliday
 
       # A card ending in 0000 is declined, and checkout stays where it is, hold
       # timer included. Any other is charged.
-      command Pay => BookingConfirmed | nil do |_trip, cmd|
+      command Pay => BookingConfirmed | nil | PaymentDeclined | PaymentCaptured do |_trip, cmd|
         card = cmd.payload.card_number.delete(' ')
         if card.end_with?('0000')
           event PaymentDeclined, last4: card[-4..], reason: 'Your card was declined. Try another one.'
         else
           event PaymentCaptured, last4: card[-4..], reference: "SR-#{SecureRandom.alphanumeric(6).upcase}"
-          to BookingConfirmed
+          event BookingConfirmed
         end
       end
 
@@ -299,9 +300,9 @@ module MachineAcceptanceHoliday
     def no_visas_needed? = visas_for.empty?
   end
 
-  # A guard that's neither a Symbol nor a lambda: anything with #call(context).
+  # A guard that's neither a Symbol nor a lambda: anything with #call(context, machine).
   module NothingToPrice
-    def self.call(tour) = tour.stops.empty?
+    def self.call(tour, _machine) = tour.stops.empty?
   end
 
   # The owner of the parts below, which take its partition and context.
@@ -322,7 +323,7 @@ module MachineAcceptanceHoliday
     evolve(StopAdded) { |tour, evt| tour.stops << [evt.payload.city, evt.payload.cost] }
 
     started Outlining do
-      command(AddStop) { |_tour, cmd| event StopAdded, city: cmd.payload.city, cost: cmd.payload.cost }
+      command(AddStop => StopAdded) { |_tour, cmd| event StopAdded, city: cmd.payload.city, cost: cmd.payload.cost }
       command PriceItinerary => Pricing
     end
 
@@ -340,7 +341,7 @@ module MachineAcceptanceHoliday
     state Quoted do
       entry(EmailQuote) { |_tour, _evt| dispatch EmailQuote }
       after(REMINDER_SECONDS => RemindTraveller)
-      command(RemindTraveller) { |_tour, _cmd| event TravellerReminded }
+      command(RemindTraveller => TravellerReminded) { |_tour, _cmd| event TravellerReminded }
       command ReviseItinerary => Outlining
       command AcceptQuote => Accepted
     end
@@ -473,16 +474,18 @@ module MachineAcceptanceHoliday
     evolve(SeatsTicketed) { |tour, evt| tour.pnr = evt.payload.pnr }
 
     initial do
-      command RequestTour => PlanningMachine do |_tour, cmd|
+      command RequestTour => PlanningMachine | TourRequested do |_tour, cmd|
         event TourRequested, cmd.payload.to_h.slice(:budget, :deposit, :visas_for)
+        event PlanningMachine
       end
     end
 
     state PlanningMachine do
       on_final PlanningMachine::Agreed => Reserving
       entry(StartPlannerChat) { |_tour, _evt| dispatch StartPlannerChat }
-      command ChangeDates => ItineraryMachine::Outlining do |_tour, cmd|
+      command ChangeDates => ItineraryMachine::Outlining | DatesChanged do |_tour, cmd|
         event DatesChanged, depart_on: cmd.payload.depart_on
+        event ItineraryMachine::Outlining
       end
       command PauseTour => OnHold
       command CancelTour => Cancelled
@@ -517,7 +520,7 @@ module MachineAcceptanceHoliday
       end
 
       children_done VisaApplication => Confirmed | VisaRefused do |_tour|
-        to(machine.children(VisaApplication).all? { |visa| visa.state == VisaApplication::Granted } ? Confirmed : VisaRefused)
+        event(machine.children(VisaApplication).all? { |visa| visa.state == VisaApplication::Granted } ? Confirmed : VisaRefused)
       end
 
       command CancelTour => Cancelled

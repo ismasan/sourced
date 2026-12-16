@@ -8,25 +8,26 @@ module Sourced
   #
   # A machine's position is its *states*: handles declared with
   # {.State} and placed with {.state}, {.final} or {.started}. Each
-  # state lists the commands it accepts, and the states each command
-  # may move the machine to. A state is also an event class: every move
-  # appends one event of the target state's class
-  # (+<type_prefix>.runtime.<name>+), whose payload says which states it
-  # left and entered; the machine's position is replayed from those. Domain
-  # facts are data events, which only change the domain +context+:
+  # state lists the commands it accepts, and what each may append: the
+  # states it may move the machine to, and data events. A state is also a
+  # domain event class (+<type_prefix>.<name>+, its payload declared in
+  # {.State}'s block): every move appends one event of the target state's
+  # class, whose {Transition} (in its local metadata) says which states it
+  # left and entered; the machine's position is replayed from those. Data
+  # events only change the domain +context+:
   #
   #   class OrderMachine < Sourced::Machine
   #     partition_by :order_id
   #
-  #     Placed    = State(:placed)
+  #     Placed    = State(:placed) { attribute :total, Integer }
   #     Completed = State(:completed)
   #     Cancelled = State(:cancelled)
   #
   #     context { OrderState.new }
-  #     evolve(ItemAdded) { |order, evt| order.add(evt.payload.sku) }
+  #     evolve(Placed) { |order, evt| order.total = evt.payload.total }
   #
   #     initial do
-  #       command PlaceOrder => Placed
+  #       command PlaceOrder => Placed               # Placed's total from PlaceOrder's
   #     end
   #
   #     state Placed do
@@ -34,9 +35,9 @@ module Sourced
   #
   #       region :payment do                         # regions are active while Placed is
   #         initial do
-  #           command Pay => [:captured, :declined] do |order, cmd|   # Symbols: an Array, not |
+  #           command Pay => [:captured, :declined, PaymentAttempted] do |order, cmd|   # Symbols: an Array, not |
   #             event PaymentAttempted, ok: cmd.payload.ok   # data
-  #             to(cmd.payload.ok ? :captured : :declined)
+  #             event(cmd.payload.ok ? :captured : :declined)  # a state: moves there
   #           end
   #         end
   #         final :captured
@@ -55,8 +56,9 @@ module Sourced
   #     final Cancelled
   #   end
   #
-  # A command moves the machine to one of its declared states, or nowhere
-  # when the declaration includes +nil+ (or has no arrow). Commands no active
+  # A command declares what it appends, as a {Decider}'s does: states, one
+  # of which it moves the machine to, data events, and +nil+ when it may
+  # append nothing (no arrow is +nil+ alone). Commands no active
   # state accepts are refused: see {#handles_command?}.
   #
   # Like a {Decider}, a machine is one reactor and one consumer group: every
@@ -129,8 +131,12 @@ module Sourced
     # registered with a Router, and before its first instance is built.
     DefinitionError = Class.new(Error)
 
-    # Raised when a handler moves the machine somewhere its command didn't declare.
+    # Raised when a handler moves the machine twice.
     TransitionError = Class.new(Error)
+
+    # Raised when a handler appends an event (a state's or a data event) its
+    # declaration doesn't list, or appends nothing without declaring +nil+.
+    UndeclaredEventError = Class.new(UndeclaredOutputError)
 
     # Raised when a handler starts a child its +starts:+ doesn't declare, or
     # starts fewer children than it declares.
@@ -150,6 +156,10 @@ module Sourced
     # named, ex. two placements of a part.
     AmbiguousRegionError = Class.new(Error)
 
+    # Raised when a state event (or a child's +Started+) is built without
+    # its {Transition}: only a machine moving builds one.
+    MissingTransitionError = Class.new(Error)
+
     INITIAL = :initial
 
     AFTER_PAIR = "'1h' => Command | Other | nil"
@@ -168,10 +178,73 @@ module Sourced
     # The base of the events {.stopped} generates (+Started+, +Finished+).
     ChildEvent = Class.new(Sourced::Event)
 
+    # The base of the command {.stopped} generates (+Stop+).
+    ChildCommand = Class.new(Sourced::Command)
+
+    # Where a transition moved its machine: what triggered it, the state it
+    # left from and went to, and the paths it exited and entered. Replay
+    # applies +exited+ / +entered+; it never re-runs transition rules. Typed,
+    # so a transition event's metadata is encoded and decoded through it.
+    class Transition < Sourced::Types::Data
+      attribute :trigger, String
+      attribute :source, String
+      attribute :target, String
+      attribute :exited, Sourced::Types::Array[String]
+      attribute :entered, Sourced::Types::Array[String]
+    end
+
+    # Metadata key, under {Sourced::Message::LOCAL_METADATA_KEY}, of a
+    # transition event's {Transition}. Local metadata isn't copied by
+    # +correlate+, so it stays on the event that moved the machine.
+    TRANSITION_KEY = :transition
+
+    # The events that move a machine ({State}s, and a child's +Started+):
+    # their {Transition} is in their metadata, typed, so the store's codec
+    # encodes and decodes it with the message. Building one without it raises
+    # {MissingTransitionError}.
+    module Transitional
+      JSONValue = Sourced::Message::Types::JSONValue
+
+      Metadata = Sourced::Types::Hash[
+        Sourced::Message::LOCAL_METADATA_KEY => Sourced::Types::Hash[
+          TRANSITION_KEY => Transition,
+          Sourced::Types::Symbol => JSONValue
+        ],
+        Sourced::Types::Symbol => JSONValue
+      ]
+
+      def self.included(base)
+        base.attribute :metadata, Metadata
+      end
+
+      # The metadata a transition event is built with.
+      # @return [Hash]
+      def self.metadata(**transition)
+        { Sourced::Message::LOCAL_METADATA_KEY => { TRANSITION_KEY => Transition.new(transition) } }
+      end
+
+      # @return [Transition]
+      def transition = metadata.dig(Sourced::Message::LOCAL_METADATA_KEY, TRANSITION_KEY)
+
+      private
+
+      def prepare_attributes(attrs)
+        if attrs.dig(:metadata, Sourced::Message::LOCAL_METADATA_KEY, TRANSITION_KEY).nil?
+          raise MissingTransitionError,
+                "#{self.class} needs its transition in metadata[:#{Sourced::Message::LOCAL_METADATA_KEY}][:#{TRANSITION_KEY}]: " \
+                'state events are appended by a machine moving (in specs, use GWT .at)'
+        end
+
+        super
+      end
+    end
+
     # The constants {.stopped} generates.
     CHILD_MESSAGES = %i[Stop Started Finished].freeze
 
     NONE = [].freeze
+    # What a blockless step built from the partition keys alone takes them from.
+    KEYS_ONLY = [nil].freeze
 
     # A state: a position in a machine's chart, and the event recording
     # a transition to it. {Machine.State} generates one subclass per name,
@@ -179,8 +252,10 @@ module Sourced
     # definition, so a part mounted twice has each of its states at two
     # paths), transitions target it, and the machine appends it. A part's
     # states are its owner's: typed by the owner's prefix, keyed by its
-    # partition keys. Positions are the paths in the payload, never the class.
+    # partition keys. Positions are the paths in its {Transition}, never the class.
     class State < Sourced::Event
+      include Transitional
+
       # @return [Class<State>] itself: a handle, like a {History}'s +state+
       def self.state = self
 
@@ -225,12 +300,12 @@ module Sourced
       def self.to_s = name || (state ? "#{machine}:#{state_name}" : super)
       def self.inspect = to_s
 
-      # Generate a state class: +machine+'s partition keys and the transition
-      # attributes. A type can be taken over only by a class for the same
+      # Generate a state class: +machine+'s partition keys as its payload,
+      # then the attributes +block+ declares. A type can be taken over only by a class for the same
       # machine (a reloaded or redefined one); any other clash raises, since
       # the registry would silently replace it.
       # @api private
-      def self.__generate(type, machine:, state_name:, part: nil)
+      def self.__generate(type, machine:, state_name:, part: nil, &block)
         existing = Sourced::Message.registry[type]
         unless existing.nil? || (Class === existing && existing < State && existing.machine.__type_owner_key == machine.__type_owner_key)
           raise DefinitionError, "#{machine}: message type #{type.inspect} is already #{existing}'s"
@@ -239,7 +314,7 @@ module Sourced
         schema = machine.partition_schema
         klass = define(type) do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
-          Machine.__transition_attributes(self)
+          instance_exec(&block) if block
         end
         klass.instance_variable_set(:@machine, machine)
         klass.instance_variable_set(:@state_name, state_name)
@@ -247,6 +322,9 @@ module Sourced
         klass
       end
     end
+
+    # What a machine generates: states, and children's messages.
+    GENERATED_KINDS = [State, ChildEvent, ChildCommand].freeze
 
     # @return [Boolean] whether +value+ is a state handle
     def self.handle?(value) = Class === value && value < State
@@ -280,9 +358,20 @@ module Sourced
         case other
         in Targets then with(members: members | other.members)
         in nil | History then with(members: members | [other])
+        # A data event a handler may append alongside its states.
+        in Class if other < Sourced::Message && !(other < State) then with(members: members | [other])
         else with(members: members | [other.to_state_handle])
         end
       end
+
+      # Pattern matching: whether any member matches, as each {State.===}
+      # does (a machine or configuration where it's active, or its event).
+      #
+      #   Settled = OrderMachine::Delivered | OrderMachine::Cancelled
+      #   case order
+      #   in Settled then …
+      #   end
+      def ===(other) = members.any? { |member| member === other }
 
       def to_s = members.map { |member| member.nil? ? 'nil' : member.to_s }.join(' | ')
       def inspect = to_s
@@ -315,39 +404,55 @@ module Sourced
       def inspect = to_s
     end
 
-    # A command a state accepts, and the states it may move to.
-    # +nil+ among the targets means "may stay". +starts+ are the children it
+    # A command a state accepts, and what its handler may append, as a
+    # {Decider}'s command declares it: the states it may move to (+targets+,
+    # one at most per decision) and the data events (+outputs+). +nil+ among
+    # the targets means it may append nothing. +starts+ are the children it
     # may start, +nil+ among them meaning starting any is optional.
-    CommandDef = Data.define(:command_class, :targets, :block, :starts) do
-      def initialize(starts: NONE, **) = super
+    #
+    # A command's +guard+ (+if:+), when it has one, is a +#call(machine)+,
+    # +machine+ the configuration: the state accepts the command only where
+    # it passes. It sees no context, so a {Configuration} built from paths
+    # alone answers {Configuration#available_commands} as the machine does.
+    # +guard_label+ names it for rendering.
+    CommandDef = Data.define(:command_class, :targets, :outputs, :block, :starts, :state_targets, :guard, :guard_label) do
+      def initialize(targets:, starts: NONE, outputs: NONE, guard: nil, guard_label: nil, **)
+        super(targets:, starts:, outputs:, state_targets: targets.compact.freeze, guard:, guard_label:, **)
+      end
 
-      # Moves to its single target when the handler doesn't choose one.
-      def auto? = targets.size == 1 && !targets.first.nil?
+      def guarded? = !guard.nil?
+      # Whether its state accepts the command where the machine is.
+      # @param machine [Configuration] the configuration
+      def available?(machine) = guard.nil? || guard.call(machine)
+
+      # Without a block, moves to its only output, a state.
+      def auto? = block.nil? && outputs.empty? && targets.size == 1 && !targets.first.nil?
       def optional? = targets.include?(nil)
-      def state_targets = targets.compact
       def started_machines = starts.compact
       # Without a block, starts its only child from the message's payload.
       def auto_start? = block.nil? && starts.size == 1 && !starts.first.nil?
       def must_start? = starts.any? && !starts.include?(nil)
     end
 
-    # What a guard is called with: the domain context.
+    # A guard: called with the domain context and the machine's
+    # configuration (its {View}).
     GuardInterface = Types::Interface[:call]
 
     # The guard of an unguarded +always+ or +done+.
-    UNGUARDED = ->(_context) { true }
+    UNGUARDED = ->(_context, _machine) { true }
 
     # A transition taken without a command (+always+, +done+), when its guard
-    # passes. +guard+ is a +#call(context)+ (+UNGUARDED+ when declared without
-    # one); +guard_label+ names it for rendering.
+    # passes. +guard+ is a +#call(context, machine)+ (+UNGUARDED+ when
+    # declared without one); +guard_label+ names it for rendering.
     Eventless = Data.define(:target, :guard, :guard_label) do
-      # @param guard [Symbol, #call(context), nil] a Symbol is sent to the domain context
+      # @param guard [Symbol, #call(context, machine), nil] a Symbol is sent to the domain context
+      # @param label [String, Symbol, nil] names the guard in place of the default
       # @return [Eventless]
-      def self.build(target, guard)
+      def self.build(target, guard, label = nil)
         case guard
         in nil then new(target:, guard: UNGUARDED, guard_label: nil)
-        in Symbol then new(target:, guard: ->(context) { context.public_send(guard) }, guard_label: guard.to_s)
-        in GuardInterface then new(target:, guard:, guard_label: label_for(guard))
+        in Symbol then new(target:, guard: ->(context, _machine) { context.public_send(guard) }, guard_label: (label || guard).to_s)
+        in GuardInterface then new(target:, guard:, guard_label: (label || label_for(guard)).to_s)
         end
       end
 
@@ -361,7 +466,8 @@ module Sourced
       end
 
       def guarded? = !guard.equal?(UNGUARDED)
-      def pass?(context) = guard.call(context)
+      # @param machine [View] the configuration
+      def pass?(context, machine) = guard.call(context, machine)
     end
 
     # What a computed timer delay is called with: the domain context.
@@ -529,7 +635,7 @@ module Sourced
       def final(handle, &block) = @machine.send(:__define_node, @region, handle, final: true, &block)
 
       # @see Machine.State
-      def State(name) = @machine.State(name)
+      def State(name, &) = @machine.State(name, &)
     end
 
     # Evaluates a state's block: +command+, +on+, +entry+, +exit+, +after+,
@@ -541,18 +647,42 @@ module Sourced
       end
 
       # @see Machine.State
-      def State(name) = @machine.State(name)
+      def State(name, &) = @machine.State(name, &)
 
-      # @overload command(command_class => target, &block)
-      #   @param target [State, Symbol, Targets, Array, nil] a state, a union of them, or +nil+
+      # Declares what the handler may append, as a {Decider}'s +command+:
+      # states (at most one per decision, which moves the machine there),
+      # data events, and +nil+ when it may append nothing. The block appends
+      # them with {Machine#event}. Without a block, it moves to its only
+      # output, a state, filled from the command's attributes of the same
+      # names (+validate!+ checks they fit).
+      #
+      #   command Place => Placed | CustomerNoted do |_order, cmd|
+      #     event CustomerNoted, email: cmd.payload.email
+      #     event Placed, amount: cmd.payload.amount
+      #   end
+      #   command Pay => Paid             # Paid's attributes from Pay's
+      #
+      # @overload command(command_class => outputs, &block)
+      #   @param outputs [State, Symbol, Class, Targets, Plumb::Or, Array, nil]
+      #     states and data events, a union of them, or +nil+
       # @overload command(command_class, &block)
-      #   Data only: same as +command_class => nil+.
+      #   Appends nothing: same as +command_class => nil+.
       #
       # +starts:+ declares the children the handler may start with
       # {Machine#start}: a machine, or a union of them (+A | B+, +A | nil+).
       # Without a block, +starts: A+ starts one +A+ from the command's payload.
-      def command(declaration = nil, starts: nil, **arrow, &block)
-        definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, starts:)
+      #
+      # +if:+ makes the state accept the command only where the guard
+      # passes: a +#call(machine)+, +machine+ the configuration (no
+      # context, so {Configuration#available_commands} answers it from
+      # paths alone). Where it fails, the state doesn't accept the command:
+      # an ancestor accepting it handles it, or it's refused. +label:+
+      # names the guard in charts.
+      #
+      #   command RefetchLink => Fetching, if: ->(machine) { machine.in?(Settled) }, label: 'settled?'
+      def command(declaration = nil, starts: nil, if: nil, label: nil, **arrow, &block)
+        definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, starts:,
+                                                                                                     guard: binding.local_variable_get(:if), label:)
         if @node.commands.key?(definition.command_class)
           raise DefinitionError, "#{@machine}: #{@node.label} accepts #{definition.command_class} twice"
         end
@@ -560,19 +690,29 @@ module Sourced
         @node.commands[definition.command_class] = definition
       end
 
-      # Move when the machine claims +event_class+, appended by another reactor,
-      # while this state is active. Decided like a command: the same
-      # targets, +to+ and +nil+; the block gets +(context, event)+. Skipped when
-      # replaying.
+      # Decide when the machine claims +event_class+, appended by another
+      # reactor, while this state is active. Decided like a command: the same
+      # outputs, +event+ and +nil+; the block gets +(context, event)+. Skipped
+      # when replaying.
       #
-      # @overload on(event_class => target, &block)
-      # @overload on(event_class, &block) data only
+      # Another machine's state is an event like any other: +on
+      # OrderMachine::Paid => Shipping+ reacts to that machine entering
+      # +Paid+ (each time it does: a self-transition appends it again). Its
+      # own states, and its parts', aren't: they move it.
+      #
+      # @overload on(event_class => outputs, &block)
+      # @overload on(event_class, &block) appends nothing
       def on(declaration = nil, starts: nil, **arrow, &block)
+        if arrow.key?(:if) || arrow.key?(:label)
+          raise DefinitionError, "#{@machine}: on takes no if: (a command's guard is for what the machine offers); decide in its block"
+        end
         definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, what: 'on', starts:)
         event_class = definition.command_class
         case event_class
+        in Class if event_class < State && event_class.machine.chart_owner == @machine.chart_owner
+          raise DefinitionError, "#{@machine}: on #{event_class}: its own state; on takes another reactor's event, or another machine's state"
         in Class if event_class < State
-          raise DefinitionError, "#{@machine}: on #{event_class}: a state class; on takes another reactor's event"
+          nil
         in Class if event_class < ChildEvent
           raise DefinitionError, "#{@machine}: on #{event_class}: a child machine's event; use start … on_done or children_done"
         in Class if event_class < Sourced::Event
@@ -692,9 +832,12 @@ module Sourced
       #   done Partial
       #
       # @param target [State, Symbol] a state of this region or an ancestor's
-      # @param guard [Symbol, #call, nil] +if:+, of the domain context
-      def done(target, if: nil)
-        @node.dones << @machine.send(:__eventless, @node, 'done', target, binding.local_variable_get(:if), @node.dones)
+      # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
+      #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
+      # @param label [String, Symbol, nil] the guard's name in charts, in place of
+      #   the Symbol's or the callable's
+      def done(target, if: nil, label: nil)
+        @node.dones << @machine.send(:__eventless, @node, 'done', target, binding.local_variable_get(:if), label, @node.dones)
       end
 
       # An eventless transition: as soon as this state is entered, and
@@ -704,18 +847,22 @@ module Sourced
       # timers.
       #
       #   state Reviewing do
-      #     always Cancelled, if: ->(trip) { trip.any?('cancelled') }
+      #     always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
       #     always Confirmed, if: :all_confirmed?
+      #     always Shipped, if: ->(_trip, machine) { machine.in?(Paid) }, label: 'paid?'
       #     always AwaitingSuppliers
       #   end
       #
       # @param target [State, Symbol]
-      # @param guard [Symbol, #call, nil] +if:+, of the domain context
-      def always(target, if: nil)
+      # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
+      #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
+      # @param label [String, Symbol, nil] the guard's name in charts, in place of
+      #   the Symbol's or the callable's
+      def always(target, if: nil, label: nil)
         raise DefinitionError, "#{@machine}: the initial position is never entered, so no always" if @node.initial?
         raise DefinitionError, "#{@machine}: final state #{@node.label} can't have always" if @node.final?
 
-        @node.always << @machine.send(:__eventless, @node, 'always', target, binding.local_variable_get(:if), @node.always)
+        @node.always << @machine.send(:__eventless, @node, 'always', target, binding.local_variable_get(:if), label, @node.always)
       end
 
       # For a part's compound state (+state SomePart+): when the part
@@ -765,7 +912,7 @@ module Sourced
       # handler would.
       #
       #   children_done LineMachine => LinesDone | LinesPartiallyFailed do |order|
-      #     to(machine.children(LineMachine).all? { |line| line.state == LineMachine::Picked } ? LinesDone : LinesPartiallyFailed)
+      #     event(machine.children(LineMachine).all? { |line| line.state == LineMachine::Picked } ? LinesDone : LinesPartiallyFailed)
       #   end
       def children_done(declaration = nil, starts: nil, **arrow, &block)
         declaration = __declaration(declaration, arrow)
@@ -779,12 +926,15 @@ module Sourced
         end
 
         what = "children_done #{child.group_label}"
-        targets = @machine.send(:__flatten_targets, target)
+        targets, outputs = @machine.send(:__split_outputs, @machine.send(:__flatten_outputs, target))
         raise DefinitionError, "#{@machine}: #{what} must move to a state, not nil" if targets.include?(nil)
-        raise DefinitionError, "#{@machine}: #{what} with several states needs a block" if block.nil? && targets.size > 1
+        raise DefinitionError, "#{@machine}: #{what} must move to a state" if targets.empty?
+        if block.nil? && (targets.size > 1 || outputs.any?)
+          raise DefinitionError, "#{@machine}: #{what} with several outputs needs a block"
+        end
 
         starts = @machine.send(:__starts, starts, block, what)
-        definition = CommandDef.new(command_class: what, targets: targets.uniq, block:, starts:)
+        definition = CommandDef.new(command_class: what, targets:, outputs:, block:, starts:)
         @node.children_joins << ChildrenJoin.new(machine: child, definition:)
       end
 
@@ -891,7 +1041,9 @@ module Sourced
       #
       # @return [Set<Class>]
       def available_commands
-        commands = @runtime.active_nodes.flat_map { |node| node.commands.keys }
+        commands = @runtime.active_nodes.flat_map do |node|
+          node.commands.each_value.select { it.available?(self) }.map(&:command_class)
+        end
         commands << @machine::Stop if @machine.stop_state && !@runtime.current_node(@runtime.root).initial? && !final?
         commands.to_set.freeze
       end
@@ -913,8 +1065,12 @@ module Sourced
       #   Whether the state at +path+ (+'reserving.suppliers.hotel.holding'+) is active.
       # @overload in?(region_name, state)
       #   Whether a region named +region_name+ is active and at +state+ (or +:initial+).
+      # @overload in?(union)
+      #   Whether any state of +union+ ({Targets}, +A | B+) is active.
       def in?(*args)
         case args
+        in [Targets => union]
+          union.members.any? { |member| !member.nil? && !(member in History) && in?(member) }
         in [Class => state]
           state = Machine.state_handle(state)
           @runtime.active_nodes.any? { |node| node.key == state }
@@ -1090,8 +1246,7 @@ module Sourced
       # @param history [History, nil]
       # @return [Array(Array<PlacedNode>, Array<PlacedNode>)] exited and entered
       def transition_sets(source, target, history: nil)
-        lineage = target.region.lineage
-        domain = source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+        domain = @tree.domain(source, target)
         raise Error, "no region holds both #{source.label} and #{target.label}" unless domain
 
         exited = exits_from(current_node(domain)).reject(&:initial?)
@@ -1107,8 +1262,9 @@ module Sourced
       # @raise [Error] if a path enters an inactive region
       def apply(event)
         # A region's history is where it was when its state was last left.
-        event.payload.exited.each { |path| @tree.node_at(path, event).regions.each { |region| remember(region) } }
-        event.payload.entered.each do |path|
+        transition = event.transition
+        transition.exited.each { |path| @tree.node_at(path, event).regions.each { |region| remember(region) } }
+        transition.entered.each do |path|
           node = @tree.node_at(path, event)
           raise Error, "#{event.type} #{event.id} enters #{path}, in an inactive region" unless active?(node.region)
 
@@ -1190,8 +1346,7 @@ module Sourced
 
       # @param last [Hash{PlacedRegion => Symbol}, nil] each region's history, for +history+
       def entry_path(target, domain, history:, last:)
-        chain = [target]
-        chain.unshift(chain.first.region.parent) until chain.first.region.equal?(domain)
+        chain = @tree.entry_chain(target, domain)
         chain.each_with_index.flat_map do |node, i|
           below = chain[i + 1]
           next [node] if below
@@ -1277,7 +1432,7 @@ module Sourced
         end
 
         schema = partition_schema
-        const_set(:Stop, Sourced::Command.define("#{type_prefix}.runtime.child.stop") { schema.to_h.each { |key, key_type| reference key.to_sym, key_type } })
+        const_set(:Stop, ChildCommand.define("#{type_prefix}.machine.stop") { schema.to_h.each { |key, key_type| reference key.to_sym, key_type } })
         __define_child_messages
       end
 
@@ -1350,6 +1505,16 @@ module Sourced
         return @__handled_events if @__handled_events
 
         all_nodes.flat_map { |node| node.ons.keys }.uniq
+      end
+
+      # The data events declared by handlers (+command+, +on+ and
+      # +children_done+, parts' included): like a {Decider}'s outputs, held
+      # to every partition key by {PartitionSchema.check!}.
+      # @return [Array<Class>]
+      def produced_messages
+        all_nodes.flat_map do |node|
+          (node.commands.values + node.ons.values + node.children_joins.map(&:definition)).flat_map(&:outputs)
+        end.uniq
       end
 
       # Claimed: commands and +on+ events to decide, transitions to run entry
@@ -1559,7 +1724,7 @@ module Sourced
       def __state_type(name)
         raise DefinitionError, 'a machine needs a name or a consumer_group before its states' unless group_id
 
-        "#{type_prefix}.runtime.#{name}"
+        "#{type_prefix}.#{name}"
       end
 
       def __check_declared_first!(what)
@@ -1570,15 +1735,15 @@ module Sourced
 
       def __define_child_messages
         schema = partition_schema
-        const_set(:Started, ChildEvent.define("#{type_prefix}.runtime.child.started") do
+        const_set(:Started, ChildEvent.define("#{type_prefix}.machine.started") do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
-          Machine.__transition_attributes(self)
           attribute :input, Sourced::Types::Hash.default { {} }
           # The parent's state that started it, for the parent to tell placements apart.
           attribute :parent_state, (Sourced::Types::String | Sourced::Types::Nil).default(nil)
         end)
+        self::Started.include(Transitional)
         @__started_class = self::Started
-        @__finished_class = const_set(:Finished, ChildEvent.define("#{type_prefix}.runtime.child.finished") do
+        @__finished_class = const_set(:Finished, ChildEvent.define("#{type_prefix}.machine.finished") do
           schema.to_h.each { |key, key_type| reference key.to_sym, key_type }
           attribute :final, String
         end)
@@ -1603,6 +1768,7 @@ module Sourced
         if start_state && !root.nodes.key?(start_state)
           raise DefinitionError, "#{self}: start #{start_state} must be a state of the root region"
         end
+        __check_filled_state!('stopped', stop_state) if stop_state
 
         accepted = handled_commands.to_set
         tree.all_nodes.each do |node|
@@ -1612,16 +1778,21 @@ module Sourced
           node.commands.each_value do |definition|
             __check_auto_start!(definition, __attribute_names(definition.command_class), "command #{definition.command_class}")
             definition.state_targets.each { |target| __check_target!(tree, node, target) }
+            __check_blockless_move!(definition, "command #{definition.command_class}")
           end
           node.ons.each_value do |definition|
             __check_auto_start!(definition, __attribute_names(definition.command_class), "on #{definition.command_class}")
             definition.state_targets.each { |target| __check_target!(tree, node, target) }
+            __check_blockless_move!(definition, "on #{definition.command_class}")
           end
           __check_transient!(node) if node.transient?
-          node.afters.each { |timer| __check_timer!(node, timer, accepted) }
-          node.entries.each { |action| __check_action!(node, 'entry', action) }
-          node.exits.each { |action| __check_action!(node, 'exit', action) }
-          node.always.each { |eventless| __check_target!(tree, node, eventless.target) }
+          node.afters.each { |timer| __check_timer!(tree, node, timer, accepted) }
+          node.entries.each { |action| __check_action!(tree.entered_by(node), node, 'entry', action) }
+          node.exits.each { |action| __check_action!(KEYS_ONLY, node, 'exit', action) }
+          node.always.each do |eventless|
+            __check_target!(tree, node, eventless.target)
+            __check_filled_state!("#{node.label}'s always", eventless.target.state)
+          end
           __check_join!(tree, node) if node.dones.any? || node.regions.any?
           node.children_joins.each { |join| __check_children_join!(tree, node, join) }
           node.invokes.each { |spec| __check_invoke!(tree, node, spec) }
@@ -1636,6 +1807,7 @@ module Sourced
         tree.children.each { |child| __check_child!(child) }
         __check_part_prefixes!(tree)
         __check_part_evolves!(tree)
+        __check_types!
         PartitionSchema.check!(self, error: DefinitionError)
       end
 
@@ -1678,6 +1850,7 @@ module Sourced
         region.on_final.each do |final, target|
           __check_root_final!(region.machine, final, "region #{region.path} on_final")
           tree.resolve(region.parent, target)
+          __check_filled_state!("region #{region.path}'s on_final", target.state)
         end
       end
 
@@ -1685,6 +1858,7 @@ module Sourced
         spec.on_done.each do |child_final, target|
           __check_root_final!(spec.machine, child_final, "start #{spec.machine}'s on_done")
           tree.resolve(node, target)
+          __check_filled_state!("#{node.label}'s start #{spec.machine} on_done", target.state)
         end
       end
 
@@ -1710,6 +1884,7 @@ module Sourced
         # No message to take a started child's keys from: only ours.
         __check_auto_start!(join.definition, partition_keys, join.definition.command_class)
         join.definition.state_targets.each { |target| __check_target!(tree, node, target) }
+        __check_blockless_move!(join.definition, "#{node.label}'s children_done #{join.machine}", trigger: nil)
       end
 
       # A blockless handler starting a child takes the child's keys from its
@@ -1726,28 +1901,89 @@ module Sourced
       end
 
       # A timer's commands are accepted somewhere, or they'd never be handled.
-      # Without a block, they're built from the partition keys alone.
-      def __check_timer!(node, timer, accepted)
+      # Without a block, they're built from the event entering the state.
+      def __check_timer!(tree, node, timer, accepted)
         label = "#{node.label}'s after(#{timer.label})"
         timer.commands.each do |command|
           raise DefinitionError, "#{self}: #{label} dispatches #{command}, which no state accepts" unless accepted.include?(command)
-          __check_fillable!(label, command) unless timer.block
+          __check_dispatched!(tree.entered_by(node), node, label, command) unless timer.block
         end
       end
 
-      def __check_action!(node, what, action)
+      # A blockless action dispatches its commands built from +sources+:
+      # +entry+'s, the classes whose event can enter the state
+      # ({Tree#entered_by}); +exit+'s, +[nil]+ (the partition keys only),
+      # as the event at hand is the one leaving it.
+      def __check_action!(sources, node, what, action)
         return if action.block
 
-        action.outputs.messages.each { |message_class| __check_fillable!("#{node.label}'s #{what}", message_class) }
+        action.outputs.messages.each { |message_class| __check_dispatched!(sources, node, "#{node.label}'s #{what}", message_class) }
       end
 
-      # What's dispatched without a block gets the partition keys only.
-      def __check_fillable!(label, message_class)
-        missing = (message_class::Payload._schema.resolve({}).errors || {}).keys - partition_keys
-        return if missing.empty?
+      def __check_dispatched!(sources, node, label, message_class)
+        sources.each do |source|
+          taking = source && ", taking #{source}'s attributes (it enters #{node.path})"
+          __check_fill!(message_class, source, "#{label} dispatches #{message_class} without a block#{taking}")
+        end
+      end
 
-        raise DefinitionError, "#{self}: #{label} dispatches #{message_class} without a block, " \
-                               "so it can't fill #{message_class}'s #{missing.join(', ')}"
+      # States share their type namespace with the machine's commands and
+      # events (and a child's +Started+ / +Finished+ / +Stop+ with its own):
+      # each type must still be its class's alone, or the store would decode
+      # one type into another class. A class of the same kind under the type
+      # is a redefinition (ex. a reloaded machine), which takes it over.
+      def __check_types!
+        children = CHILD_MESSAGES.filter_map { |name| const_get(name, false) if const_defined?(name, false) }
+        (__transition_classes + children).uniq.each do |klass|
+          kind = GENERATED_KINDS.find { |base| klass < base }
+          others = [Sourced::Event.registry[klass.type], Sourced::Command.registry[klass.type]]
+                   .compact.reject { |other| other.equal?(klass) || other < kind }
+          next if others.empty?
+
+          raise DefinitionError, "#{self}: message type #{klass.type.inspect} is #{klass}'s and #{others.join(', ')}'s"
+        end
+      end
+
+      # A blockless handler moves to its only output, a state, giving it the
+      # trigger's attributes of the same names (+trigger+ nil for a
+      # +children_done+, which has none: the partition keys only).
+      def __check_blockless_move!(definition, label, trigger: definition.command_class)
+        return unless definition.auto?
+
+        __check_filled_state!(label, definition.targets.first.state, trigger)
+      end
+
+      # A state appended without a block to give it data.
+      def __check_filled_state!(label, handle, source = nil)
+        __check_fill!(handle, source, "#{label} moves to #{handle} without a block")
+      end
+
+      # +target+ built from +source+'s attributes of the same names (and the
+      # partition keys): +target+'s others must be optional, and each one it
+      # takes a subtype of +target+'s, required where +target+'s is. Without
+      # a +source+, from the partition keys only.
+      # @param what [String] the step, for errors
+      def __check_fill!(target, source, what)
+        required = PartitionSchema.required_attributes(target)
+        unless source
+          missing = required - partition_keys
+          return if missing.empty?
+
+          raise DefinitionError, "#{self}: #{what}, so it can't fill #{target}'s #{missing.join(', ')}"
+        end
+
+        given = PartitionSchema.attributes_of(source)
+        PartitionSchema.attributes_of(target).except(*partition_keys).each do |name, (type, _)|
+          unless (source_type, optional = given[name])
+            next unless required.include?(name)
+
+            raise DefinitionError, "#{self}: #{what}, and #{source} has no #{name} to fill it"
+          end
+          next if source_type <= type && !(optional && required.include?(name))
+
+          raise DefinitionError, "#{self}: #{what}, but #{source}'s #{name} " \
+                                 "(#{source_type.inspect}#{', optional' if optional}) can't fill #{target}'s (#{type.inspect})"
+        end
       end
 
       def __check_join!(tree, node)
@@ -1755,6 +1991,7 @@ module Sourced
 
         node.dones.each do |eventless|
           target = tree.resolve(node, eventless.target)
+          __check_filled_state!("#{node.label}'s done", eventless.target.state)
           raise DefinitionError, "#{self}: #{node.label}'s done targets #{target.label}, inside its own regions" if target.descendant_of?(node)
           # Restoring itself (or an ancestor) would bring back the final regions that completed it.
           if History === eventless.target && (target.equal?(node) || node.descendant_of?(target))
@@ -1823,17 +2060,6 @@ module Sourced
           end
         end
       end
-    end
-
-    # The attributes of a transition: what moved the machine, and the paths it
-    # left and entered.
-    # @api private
-    def self.__transition_attributes(message)
-      message.attribute :trigger, String
-      message.attribute :source, String
-      message.attribute :target, String
-      message.attribute :exited, Sourced::Types::Array[String]
-      message.attribute :entered, Sourced::Types::Array[String]
     end
 
     attr_reader :partition_values
@@ -1948,13 +2174,15 @@ module Sourced
     # state's handler runs only when none of its active regions accepts the
     # command. Handlers in sibling regions run in definition order, each seeing
     # the events of the ones before it; one whose state an earlier handler
-    # left doesn't run. Each handler moves the machine to one of its declared
-    # states (or nowhere, when +nil+ is declared): the one it chooses with
-    # {#to}, or its only one. Joins the decision completes follow it.
+    # left doesn't run. Each handler appends what it declares (see {#event}):
+    # at most one state, which moves the machine there, and data events; a
+    # blockless one moves to its only state. Joins the decision completes
+    # follow it.
     #
     # @param command [Sourced::Message]
     # @return [Array<Sourced::Message>] the events produced
-    # @raise [TransitionError] if a handler chose a state it didn't declare
+    # @raise [UndeclaredEventError] if a handler appends what it didn't declare,
+    #   or nothing without declaring +nil+
     def decide(command)
       if stop_command?(command)
         return [] unless stoppable?
@@ -1971,7 +2199,9 @@ module Sourced
 
       deciding do
         handlers.each do |node|
-          run_handler(node, node.commands.fetch(command.to_message.class), command) if @runtime.active_node?(node)
+          definition = node.commands.fetch(command.to_message.class)
+          # An earlier handler may have left the node, or moved where its guard reads.
+          run_handler(node, definition, command) if @runtime.active_node?(node) && definition.available?(machine)
         end
         append_eventless
       end
@@ -1992,10 +2222,11 @@ module Sourced
     # @api private
     # @param target [PlacedNode]
     # @param trigger [String]
+    # @param payload [Hash] the state's payload
     # @return [Array<Sourced::Message>] +target+'s state, and a +Finished+ at a child machine's root final
-    def __move_to(target, trigger:)
+    def __move_to(target, trigger:, payload: Plumb::BLANK_HASH)
       region = target.region.lineage.find { |candidate| @runtime.active?(candidate) }
-      deciding { transition(@runtime.current_node(region), target, trigger:) }
+      deciding { transition(@runtime.current_node(region), target, trigger:, payload:) }
     end
 
     # Decide +event+, claimed, for the deepest active states that declare
@@ -2015,29 +2246,44 @@ module Sourced
       end
     end
 
-    # Produce a data event from within a command handler and apply it
-    # immediately. Its partition keys are filled in: it must declare all of
-    # them (see #__append).
+    # Append an event from a handler, as a {Decider}'s +event+: one its
+    # declaration lists, applied at once, its partition keys filled in (it
+    # must declare all of them, see #__append). A state (a handle, a part,
+    # its name or a {History} of one) moves the machine there, at most once
+    # per handler.
     #
-    # @param event_class [Class, Symbol]
+    #   command Place => Placed | CustomerInfoAdded do |_order, cmd|
+    #     event Placed, amount: cmd.payload.amount
+    #     event CustomerInfoAdded, email: cmd.payload.email if cmd.payload.email
+    #   end
+    #
+    # @param event_class [Class, Symbol, History]
     # @param payload [Hash]
-    # @return [Sourced::Message]
+    # @return [Sourced::Message, nil] the event (nil for a state, whose event {#transition} appends)
+    # @raise [UndeclaredEventError] for an event the handler doesn't declare
+    # @raise [TransitionError] for a second state
     # @raise [InvalidEventError] if the event isn't valid
     def event(event_class, payload = {})
-      raise Error, "#{self.class}: events are produced by command handlers only" unless @uncommitted_events
-      event_class = case event_class
-                    in Class if event_class < State
-                      raise Error, "#{self.class}: #{event_class} is a state; " \
-                                   "move to it with to(#{event_class.state_name.inspect})"
-                    in Class if event_class < Part
-                      raise Error, "#{self.class}: #{event_class} is a compound state; move to it with to(#{event_class})"
-                    in Targets
-                      raise Error, "#{self.class}: #{event_class.members.compact.join(' | ')} are states; move to one of them with to"
-                    in Symbol then self.class[event_class]
-                    else event_class
-                    end
+      raise Error, "#{self.class}: events are appended by command, on and children_done handlers" unless @handler
 
-      __append(event_class.new(payload: with_partition_keys(event_class, payload)))
+      definition = @handler[:definition]
+      return __append(event_class.new(payload: with_partition_keys(event_class, payload))) if definition.outputs.include?(event_class)
+
+      case event_class
+      in Class if event_class < Sourced::Event && !Machine.handle?(event_class)
+        raise UndeclaredEventError, "#{self.class}: #{@handler[:what]} appends #{event_class}, " \
+                                    "which its declaration (#{declared(definition)}) doesn't list"
+      in Targets
+        raise Error, "#{self.class}: #{event_class} is a union of states: append one of them"
+      else
+        target = @handler[:node].machine.send(:__target, event_class, declare: false)
+        unless definition.state_targets.include?(target)
+          raise UndeclaredEventError, "#{self.class}: #{@handler[:what]} moves to #{target}, " \
+                                      "which its declaration (#{declared(definition)}) doesn't list"
+        end
+        handler_move(target, payload)
+        nil
+      end
     end
 
     # Run the exit actions of the states +msg+ left (innermost first,
@@ -2050,12 +2296,13 @@ module Sourced
       __handling_reactions([msg]) do |message|
         if self.class.__transition_class?(message.to_message.class)
           tree = self.class.tree
-          message.payload.exited.each do |path|
+          transition = message.transition
+          transition.exited.each do |path|
             left = tree.node_at(path, message)
-            left.exits.each { |action| run_action(action, message, "#{left.path} exit") }
+            left.exits.each { |action| run_action(action, message, "#{left.path} exit", source: nil) }
             left.invokes.each { |spec| stop_children(spec.machine, at: left.path) }
           end
-          entered = message.payload.entered.map { |path| tree.node_at(path, message) }
+          entered = transition.entered.map { |path| tree.node_at(path, message) }
           entered.each do |node|
             node.entries.each { |action| run_action(action, message, "#{node.path} entry") }
             start_timers(node, message)
@@ -2071,16 +2318,6 @@ module Sourced
 
     # The configuration changed: what it accepts is read again.
     def moved! = @available_commands = nil
-
-    # Choose where the running handler moves the machine: one of the
-    # states its command declared.
-    # @param target [State, Symbol]
-    def to(target)
-      raise Error, "#{self.class}: to is for command, on and children_done handlers" unless @handler
-      raise TransitionError, "#{self.class}: #{@handler[:what]} moved the machine twice" if @handler.key?(:target)
-
-      @handler[:target] = @handler[:node].machine.send(:__target, target, declare: false)
-    end
 
     def deciding
       @uncommitted_events = []
@@ -2101,20 +2338,23 @@ module Sourced
 
     # Take a declared transition from +source+: to a state, or a {History}
     # of one, resolved from +from+ (the node that declares it).
-    def move(source, target, trigger:, from: source)
+    def move(source, target, trigger:, from: source, payload: Plumb::BLANK_HASH)
       history = (target in History) ? target : nil
-      transition(source, self.class.tree.resolve(from, target), trigger:, history:)
+      transition(source, self.class.tree.resolve(from, target), trigger:, history:, payload:)
     end
 
     # Move from +source+ to +target+: append +target+'s state, and a
     # +Finished+ when it reaches one of a child machine's root finals.
-    def transition(source, target, trigger:, history: nil)
+    def transition(source, target, trigger:, history: nil, payload: Plumb::BLANK_HASH)
       exited, entered = @runtime.transition_sets(source, target, history:)
       klass = target.key
-      __append(klass.new(payload: with_partition_keys(klass, {
-        trigger:, source: source.path, target: target.path,
-        exited: exited.map(&:path), entered: entered.map(&:path)
-      })))
+      __append(klass.new(
+        payload: with_partition_keys(klass, payload),
+        metadata: Transitional.metadata(
+          trigger:, source: source.path, target: target.path,
+          exited: exited.map(&:path), entered: entered.map(&:path)
+        )
+      ))
       final = entered.find { |node| node.final? && node.region.root? }
       return unless final && (finished = self.class.__finished_class)
 
@@ -2123,8 +2363,12 @@ module Sourced
 
     # The deepest active states accepting +message+, in definition order.
     # @param kind [Symbol] +:commands+ or +:ons+
+    # A command's guard, where it has one, must pass ({CommandDef#available?}).
     def handlers_for(message, kind = :commands)
-      accepting = @runtime.active_nodes.select { |node| node.public_send(kind).key?(message.to_message.class) }
+      accepting = @runtime.active_nodes.select do |node|
+        definition = node.public_send(kind)[message.to_message.class]
+        definition && (kind != :commands || definition.available?(machine))
+      end
       accepting.reject { |node| accepting.any? { |other| other.descendant_of?(node) } }
     end
 
@@ -2169,8 +2413,9 @@ module Sourced
 
     # The first active state with a passing +always+ moves on.
     def always_step(active)
+      view = machine
       active.each do |node|
-        eventless = node.always.find { |candidate| candidate.pass?(context) }
+        eventless = node.always.find { |candidate| candidate.pass?(context, view) }
         next unless eventless
 
         move(node, eventless.target, trigger: 'always')
@@ -2185,7 +2430,7 @@ module Sourced
       active.each do |node|
         next if node.dones.empty? || !node.regions.all? { |region| @runtime.current_node(region).final? }
 
-        eventless = node.dones.find { |candidate| candidate.pass?(context) }
+        eventless = node.dones.find { |candidate| candidate.pass?(context, machine) }
         next unless eventless
 
         move(node, eventless.target, trigger: 'done')
@@ -2200,7 +2445,11 @@ module Sourced
           refs = @runtime.children(join.machine).select { |ref| ref.at.nil? }
           next if refs.empty? || !refs.all?(&:final?)
 
-          run_handler(node, join.definition, nil)
+          # The join holds until the machine leaves the state, so it must.
+          unless run_handler(node, join.definition, nil)
+            raise TransitionError, "#{self.class}: #{join.definition.command_class} must move to one of " \
+                                   "#{join.definition.state_targets.join(' | ')}"
+          end
           return true
         end
       end
@@ -2227,39 +2476,53 @@ module Sourced
       false
     end
 
-    # Run one handler: its block (or, without one, the start of its only
-    # child), then its transition, to the state the block chose with
-    # {#to}, or else its only declared one.
+    # Run one handler: its block, or, without one, the start of its only
+    # child, or the move to its only output, a state whose payload is the
+    # trigger's attributes it declares.
+    # @return [Boolean] whether it moved the machine
     def run_handler(node, definition, message)
       what = message ? message.to_message.class.to_s : definition.command_class
-      @handler = { node:, what:, starts: definition.starts, started: 0 }
+      trigger = message ? message.type : definition.command_class
+      @handler = { node:, what:, trigger:, definition:, started: 0, moved: false }
+      appended = @uncommitted_events.size
       if definition.block
         instance_exec(context, message, &definition.block)
-      elsif definition.auto_start?
-        start(definition.starts.first, message ? message.payload.to_h.except(*self.class.partition_keys) : {})
+      else
+        start(definition.starts.first, message ? message.payload.to_h.except(*self.class.partition_keys) : {}) if definition.auto_start?
+        if definition.auto?
+          target = definition.targets.first
+          handler_move(target, derived_payload(message))
+        end
       end
       if definition.must_start? && @handler[:started].zero?
         raise StartError, "#{self.class}: #{what} must start #{definition.starts.size > 1 ? 'one of ' : ''}#{Starts.new(members: definition.starts)}"
       end
-
-      target = @handler.fetch(:target) { definition.auto? ? definition.targets.first : nil }
-      @handler = nil
-
-      if target.nil?
-        return if definition.optional?
-
-        raise TransitionError, "#{self.class}: #{what} must move to one of #{declared(definition)}"
-      end
-      unless definition.state_targets.include?(target)
-        raise TransitionError, "#{self.class}: #{what} moved to #{target}, not one of #{declared(definition)}"
+      if @uncommitted_events.size == appended && !definition.optional?
+        raise UndeclaredEventError, "#{self.class}: #{what} appended nothing; declare #{declared(definition)} | nil to allow it"
       end
 
-      move(node, target, trigger: message ? message.type : definition.command_class)
+      @handler[:moved]
     ensure
       @handler = nil
     end
 
-    def declared(definition) = definition.targets.map { |t| t || 'nil' }.join(' | ')
+    # The running handler's move to +target+, one per handler.
+    def handler_move(target, payload)
+      raise TransitionError, "#{self.class}: #{@handler[:what]} moved the machine twice" if @handler[:moved]
+
+      @handler[:moved] = true
+      move(@handler[:node], target, trigger: @handler[:trigger], payload:)
+    end
+
+    # What a blockless step builds from +message+ (nil: nothing, so the
+    # partition keys only): its payload, of which +message_class+ takes the
+    # attributes it declares (checked by +validate!+), as a handler's
+    # +event Foo, cmd.payload+ does.
+    def derived_payload(message)
+      message ? message.to_message.payload : Plumb::BLANK_HASH
+    end
+
+    def declared(definition) = [*definition.state_targets, *definition.outputs, *(definition.optional? ? ['nil'] : [])].join(' | ')
 
     # Start a child the running handler declares in its +starts:+: append
     # its +Started+, with our partition keys filled in.
@@ -2274,7 +2537,7 @@ module Sourced
     # @raise [StartError] if the handler's +starts:+ doesn't declare +child+
     def start(child, payload = {})
       raise Error, "#{self.class}: start is for command, on and children_done handlers" unless @handler
-      unless Class === child && @handler[:starts].include?(child)
+      unless Class === child && @handler[:definition].starts.include?(child)
         raise StartError, "#{self.class}: #{@handler[:what]} starts #{child.inspect}, which its starts: doesn't declare"
       end
 
@@ -2289,10 +2552,12 @@ module Sourced
       klass = child::Started
       own = payload.to_h.slice(*child.partition_keys)
       paths = child.__start_paths
-      started = klass.new(payload: with_partition_keys(klass, {
-        **own, input: payload.to_h.except(*child.partition_keys), parent_state: spec.invoke? ? spec.node.path : nil,
-        trigger: 'start', source: INITIAL.to_s, target: paths.first, exited: [], entered: paths
-      }))
+      started = klass.new(
+        payload: with_partition_keys(klass, {
+          **own, input: payload.to_h.except(*child.partition_keys), parent_state: spec.invoke? ? spec.node.path : nil
+        }),
+        metadata: Transitional.metadata(trigger: 'start', source: INITIAL.to_s, target: paths.first, exited: [], entered: paths)
+      )
       if spec.invoke? && (known = @runtime.children(child).find { |ref| ref.keys == child_keys(child, started) })
         raise StartError,
               "#{self.class}: #{spec.node.path} starts #{child} #{known.keys}, already started by #{known.at || 'a handler'}: " \
@@ -2339,12 +2604,17 @@ module Sourced
     # Run an +entry+, +exit+ or +after+ action, holding what it dispatches to its outputs.
     # @param action [Action, StaticAfter, ComputedAfter]
     # @return [Array<Dispatcher>] what it dispatched
-    def run_action(action, transition, label)
+    # Without a block, each output takes the attributes of the same names
+    # from +source+: the event entering the state, or nil (the partition
+    # keys only) for an exit, whose event is the one leaving it.
+    def run_action(action, transition, label, source: transition)
       __checking_outputs(action.outputs, label) do
         if action.block
           instance_exec(context, transition, &action.block)
         else
-          action.outputs.messages.each { |message_class| dispatch message_class }
+          action.outputs.messages.each do |message_class|
+            dispatch message_class, derived_payload(source)
+          end
         end
         EMPTY_ARRAY # its block's return value isn't appended
       end

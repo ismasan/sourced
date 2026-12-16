@@ -101,42 +101,61 @@ module Sourced
     initial { command Start => Active }
 
     state Active do
-      command Stop => Stopped do |_context, cmd|
+      command Stop => Stopped | StopRecorded do |_context, cmd|
         event StopRecorded, message: cmd.payload.message
+        event Stopped
       end
-      command Retry => Retrying do |_context, cmd|
+      command Retry => Retrying | RetryScheduled do |_context, cmd|
         event RetryScheduled, **cmd.payload.to_h.except(:group_id)
+        event Retrying
       end
-      command Fail => Failed do |_context, cmd|
+      command Fail => Failed | FailureRecorded do |_context, cmd|
         event FailureRecorded, **cmd.payload.to_h.except(:group_id)
+        event Failed
       end
     end
 
     state Retrying do
       # The next attempt failed too: wait again.
-      command Retry => Retrying do |_context, cmd|
+      command Retry => Retrying | RetryScheduled do |_context, cmd|
         event RetryScheduled, **cmd.payload.to_h.except(:group_id)
+        event Retrying
       end
-      command(Recover => Active) { |_context, _cmd| event ContextCleared }
-      command Fail => Failed do |_context, cmd|
+      command Recover => Active | ContextCleared do |_context, _cmd|
+        event ContextCleared
+        event Active
+      end
+      command Fail => Failed | FailureRecorded do |_context, cmd|
         event FailureRecorded, **cmd.payload.to_h.except(:group_id)
+        event Failed
       end
       # An operator doesn't wait for the next attempt.
-      command(Start => Active) { |_context, _cmd| event ContextCleared }
-      command Stop => Stopped do |_context, cmd|
+      command Start => Active | ContextCleared do |_context, _cmd|
+        event ContextCleared
+        event Active
+      end
+      command Stop => Stopped | StopRecorded do |_context, cmd|
         event StopRecorded, message: cmd.payload.message
+        event Stopped
       end
     end
 
     state Stopped do
-      command(Start => Active) { |_context, _cmd| event ContextCleared }
+      command Start => Active | ContextCleared do |_context, _cmd|
+        event ContextCleared
+        event Active
+      end
       command Reset => Stopped
     end
 
     state Failed do
-      command(Start => Active) { |_context, _cmd| event ContextCleared }
-      command Stop => Stopped do |_context, cmd|
+      command Start => Active | ContextCleared do |_context, _cmd|
+        event ContextCleared
+        event Active
+      end
+      command Stop => Stopped | StopRecorded do |_context, cmd|
         event StopRecorded, message: cmd.payload.message
+        event Stopped
       end
       command Reset => Failed
     end

@@ -47,6 +47,24 @@ module Sourced
       RunResult = Data.define(:pairs, :messages, :context)
 
       class MessageMatcher
+        LOCAL = Sourced::Message::LOCAL_METADATA_KEY
+
+        # What +.then(Class, **payload)+ expects: a message of the class with
+        # that payload, built from the class's payload schema rather than as an
+        # instance (some messages, ex. machine states, can't be built from
+        # their payload alone).
+        Expected = Data.define(:message_class, :payload) do
+          def self.build(klass, payload)
+            payload = klass::Payload.resolve(payload).value if klass.const_defined?(:Payload)
+            new(message_class: klass, payload:)
+          end
+
+          # Compared as the expected message's class.
+          def class = message_class
+          def tags = Plumb::BLANK_HASH
+          def metadata = Plumb::BLANK_HASH
+        end
+
         def initialize(expected_messages)
           @expected_messages = Array(expected_messages)
           @errors = []
@@ -64,8 +82,11 @@ module Sourced
             actual = actual_messages[idx]
             @mismatching[idx] << "expected a #{expected.class}, got #{actual.class}" unless actual.class == expected.class
             @mismatching[idx] << "expected payload #{expected.payload.to_h.inspect}, got #{actual.payload.to_h.inspect}" unless expected.payload == actual.payload
-            # Tags are asserted when the expected message has some.
+            # Tags and local metadata are asserted when the expected message has some.
             @mismatching[idx] << "expected tags #{expected.tags.inspect}, got #{actual.tags.inspect}" unless expected.tags.empty? || expected.tags == actual.tags
+            expected_local = expected.metadata[LOCAL]
+            actual_local = actual.metadata[LOCAL]
+            @mismatching[idx] << "expected metadata[:#{LOCAL}] #{expected_local.inspect}, got #{actual_local.inspect}" unless expected_local.nil? || expected_local == actual_local
           end
 
           return false if @mismatching.any?
@@ -137,17 +158,18 @@ module Sourced
         #
         # @param target [Class<Sourced::Machine::State>, String] a state, or
         #   the path of one of its placements, for a part placed more than once
+        # @param payload [Hash] the state's payload, beyond the partition keys
         # @return [self]
         # @raise [ArgumentError] on a reactor that isn't a machine, after {#when},
         #   or for a state that isn't placed (or is placed more than once) in it
-        def at(target)
+        def at(target, **payload)
           raise 'test case already asserted' if @asserted
           raise ArgumentError, "#{@reactor_class} isn't a Sourced::Machine: at positions machines" unless machine?
           raise ArgumentError, "#{@reactor_class}: at positions the machine before when, not after" if @when_messages.any?
 
           instance = @reactor_class.new(@partition_values)
           instance.evolve(@given_messages)
-          @given_messages.concat(instance.__move_to(placement(target), trigger: AT_TRIGGER))
+          @given_messages.concat(instance.__move_to(placement(target), trigger: AT_TRIGGER, payload:))
           self
         end
 
@@ -210,7 +232,7 @@ module Sourced
 
           # Shorthand: .then(Class, key: val) → build message from class + payload
           if expected.size == 1 && expected[0].is_a?(Class) && !(expected[0] < ::Exception) && payload.any?
-            expected = [expected[0].new(payload: payload)]
+            expected = [MessageMatcher::Expected.build(expected[0], payload)]
           end
 
           # Exception expectation
@@ -388,7 +410,7 @@ module Sourced
 
           args.map do |arg|
             case arg
-            when Sourced::Message
+            when Sourced::Message, MessageMatcher::Expected
               arg
             else
               raise ArgumentError, "unsupported expected message: #{arg.inspect}"

@@ -21,7 +21,7 @@ module MachineAcceptanceHoliday
 
     def moves(events) = events.select do |e|
       Booking.transition_classes.include?(e.class)
-    end.map { |e| [e.class, e.payload.entered] }
+    end.map { |e| [e.class, e.transition.entered] }
 
     # Everything up to checkout, in one of the orders a traveller could pick.
     def picks
@@ -48,7 +48,7 @@ module MachineAcceptanceHoliday
                                     [Booking::ExtrasChosen, %w[booking_started.extras.extras_chosen]],
                                     [Booking::ItineraryReady, %w[itinerary_ready]]
                                   ])
-      expect(events.last.payload.exited).to eq(%w[
+      expect(events.last.transition.exited).to eq(%w[
                                                  booking_started.flight.flight_confirmed booking_started.hotel.hotel_confirmed booking_started.extras.extras_chosen booking_started
                                                ])
       expect(trip.context).to have_attributes(flight: 'TP1', hotel: 'h1', room: 'sea', board: 'half', extras: %w[car])
@@ -69,9 +69,9 @@ module MachineAcceptanceHoliday
       trip = booking(start, msg(ChooseHotel, hotel: 'h1'), msg(ChooseRoom, room: 'sea'))
       events = trip.decide(msg(ChooseHotel, hotel: 'h2'))
 
-      expect(events.last.payload.exited).to eq(%w[booking_started.hotel.hotel_chosen.room.room_chosen
+      expect(events.last.transition.exited).to eq(%w[booking_started.hotel.hotel_chosen.room.room_chosen
                                                   booking_started.hotel.hotel_chosen])
-      expect(events.last.payload.entered).to eq(%w[booking_started.hotel.hotel_chosen])
+      expect(events.last.transition.entered).to eq(%w[booking_started.hotel.hotel_chosen])
       expect(trip.machine.value).to eq(
         Booking::BookingStarted => { flight: :initial,
                                      hotel: { Booking::HotelChosen => { room: :initial, board: :initial } }, extras: :initial }
@@ -106,7 +106,7 @@ module MachineAcceptanceHoliday
       events = trip.decide(msg(CancelBooking))
 
       expect(events.map(&:class)).to eq([Booking::BookingCancelled])
-      expect(events.last.payload.exited).to eq(%w[booking_started.flight.flight_chosen booking_started.hotel.hotel_chosen
+      expect(events.last.transition.exited).to eq(%w[booking_started.flight.flight_chosen booking_started.hotel.hotel_chosen
                                                   booking_started])
     end
 
@@ -122,7 +122,7 @@ module MachineAcceptanceHoliday
       nodes = Sourced::Topology.build([Booking])
       pay = nodes.find { |n| n.type == 'command' && n.id == Pay.type }
       expect(pay.produces).to include(Booking::BookingConfirmed.type)
-      expect(pay.produces).not_to include(PaymentCaptured.type, PaymentDeclined.type) # data events
+      expect(pay.produces).to include(PaymentCaptured.type, PaymentDeclined.type) # data events
     end
 
     describe 'on a store' do
@@ -172,7 +172,7 @@ module MachineAcceptanceHoliday
     def msg(klass, **attrs) = klass.new(payload: { booking_id: 'b1', **attrs })
     def request(visas_for: []) = msg(RequestTour, budget: 1000, deposit: 200, visas_for:)
     def tour(*commands) = TourBooking.new(booking_id: 'b1').tap { |t| commands.each { |cmd| t.decide(cmd) } }
-    def moves(events) = events.select { |e| Sourced::Machine::State === e }.map { |e| [e.payload.trigger, e.payload.entered] }
+    def moves(events) = events.select { |e| Sourced::Machine::State === e }.map { |e| [e.transition.trigger, e.transition.entered] }
     def quoted = [request, msg(AddStop, city: 'Porto', cost: 400), msg(PriceItinerary)]
     def over_budget = [request, msg(AddStop, city: 'Porto', cost: 700), msg(AddStop, city: 'Faro', cost: 600), msg(PriceItinerary)]
 
@@ -196,7 +196,7 @@ module MachineAcceptanceHoliday
       trip = tour(*quoted)
       events = trip.decide(msg(ReviseItinerary))
 
-      expect(events.last.payload.to_h).to include(exited: %w[planning.itinerary.quoted], entered: %w[planning.itinerary.outlining])
+      expect(events.last.transition.to_h).to include(exited: %w[planning.itinerary.quoted], entered: %w[planning.itinerary.outlining])
       expect(trip.__react(events.last)).to eq([])
     end
 
@@ -205,7 +205,7 @@ module MachineAcceptanceHoliday
       events = trip.decide(msg(ChangeDates, depart_on: Date.new(2027, 5, 1)))
 
       expect(events.map(&:class)).to eq([DatesChanged, ItineraryMachine::Outlining])
-      expect(events.last.payload.to_h).to include(exited: %w[planning.itinerary.quoted planning.itinerary],
+      expect(events.last.transition.to_h).to include(exited: %w[planning.itinerary.quoted planning.itinerary],
                                                   entered: %w[planning.itinerary planning.itinerary.outlining])
       expect(trip.__react(events.last).map(&:class)).to eq([ShareItinerary])
       expect(trip.context.depart_on).to eq(Date.new(2027, 5, 1))
@@ -216,10 +216,10 @@ module MachineAcceptanceHoliday
       expect(paused.call.machine.value).to eq(TourBooking::OnHold)
 
       resumed = paused.call.decide(msg(ResumeTour))
-      expect(resumed.last.payload.entered).to eq(%w[planning planning.itinerary planning.itinerary.awaiting_sign_off])
+      expect(resumed.last.transition.entered).to eq(%w[planning planning.itinerary planning.itinerary.awaiting_sign_off])
 
       reopened = paused.call.decide(msg(ReopenPlanning))
-      expect(reopened.last.payload.entered).to eq(%w[planning planning.itinerary planning.itinerary.outlining])
+      expect(reopened.last.transition.entered).to eq(%w[planning planning.itinerary planning.itinerary.outlining])
     end
 
     it 'accepts a quote and escalates through two on_final levels to reserving, in the same decision' do
@@ -241,9 +241,9 @@ module MachineAcceptanceHoliday
       held = trip.decide(msg(HoldSeats))
 
       expect(held.map(&:class).uniq).to eq([FlightLeg::SeatsHeld])
-      expect(held.map(&:type).uniq).to eq(['machine_acceptance_holiday.tour_booking.runtime.flight_leg.seats_held'])
+      expect(held.map(&:type).uniq).to eq(['machine_acceptance_holiday.tour_booking.flight_leg.seats_held'])
       expect(held).to all(satisfy { |evt| FlightLeg::SeatsHeld === evt })
-      expect(held.map { |e| e.payload.target }).to eq(%w[reserving.outbound.seats_held reserving.return.seats_held])
+      expect(held.map { |e| e.transition.target }).to eq(%w[reserving.outbound.seats_held reserving.return.seats_held])
 
       # Only the outbound leg maps Released: losing the seats makes the tour unavailable.
       released = trip.decide(msg(ReleaseSeats))

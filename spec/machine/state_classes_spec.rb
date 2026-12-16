@@ -84,14 +84,14 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
   let(:payment) { order::PaymentMachine }
 
   describe "a part's states" do
-    it "are typed under the owner's runtime prefix and the part's" do
-      expect(payment::Authorizing.type).to eq('machine_state_classes_test.order_machine.runtime.payment.authorizing')
-      expect(order::ReviewMachine::Reviewed.type).to eq('machine_state_classes_test.order_machine.runtime.review.reviewed')
+    it "are typed under the owner's prefix and the part's" do
+      expect(payment::Authorizing.type).to eq('machine_state_classes_test.order_machine.payment.authorizing')
+      expect(order::ReviewMachine::Reviewed.type).to eq('machine_state_classes_test.order_machine.review.reviewed')
       expect(Sourced::Message.registry[payment::Authorizing.type]).to equal(payment::Authorizing)
     end
 
     it "take the owner's partition keys, and are their own handles" do
-      expect(payment::Authorizing.payload_attribute_names).to contain_exactly(:order_id, :trigger, :source, :target, :exited, :entered)
+      expect(payment::Authorizing.payload_attribute_names).to contain_exactly(:order_id)
       expect(payment::Authorizing).to have_attributes(state: payment::Authorizing, machine: payment, state_name: :authorizing)
       expect(payment::Authorizing).to be < Sourced::Machine::State
       expect(Sourced::Machine.handle?(payment::Authorizing)).to be(true)
@@ -112,7 +112,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
 
       expect(events.map(&:class)).to eq([payment::Authorizing])
       expect(payment::Authorizing === events.last).to be(true)
-      expect(events.last.payload.target).to eq('placed.payment.authorizing')
+      expect(events.last.transition.target).to eq('placed.payment.authorizing')
       expect(instance.machine.value)
         .to eq(order::Placed => { payment: payment::Authorizing, review: :initial })
     end
@@ -133,7 +133,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
       events = instance.decide(leg::Finish.new(payload: { order_id: 'o1' }))
 
       expect(events.map(&:class)).to eq([leg::Done, leg::Done])
-      expect(events.map { |evt| evt.payload.target }).to eq(%w[opened.left.done opened.right.done])
+      expect(events.map { |evt| evt.transition.target }).to eq(%w[opened.left.done opened.right.done])
       expect(instance.machine.value).to eq(split::Opened => { left: leg::Done, right: leg::Done })
     end
   end
@@ -149,7 +149,7 @@ RSpec.describe 'Sourced::Machine state classes of parts' do
       Sourced.handle!(order, payment::Capture.new(payload: { order_id: 'o1' }), store:)
 
       types = store.read_all(limit: 100).messages.map { |m| m.type.delete_prefix('machine_state_classes_test.order_machine.') }
-      expect(types).to include('runtime.payment.authorizing', 'runtime.payment.captured')
+      expect(types).to include('payment.authorizing', 'payment.captured')
       expect(order.load(store:, order_id: 'o1').value)
         .to eq(order::Placed => { payment: payment::Captured, review: :initial })
       expect(order.load(store:, order_id: 'o2').value).to eq(:initial)

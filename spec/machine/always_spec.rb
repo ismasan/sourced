@@ -28,12 +28,12 @@ module MachineAlwaysTest
 
   # Guards as callables: a module and an instance.
   module AnyCancelled
-    def self.call(trip) = trip.any?('cancelled')
+    def self.call(trip, _machine) = trip.any?('cancelled')
   end
 
   class AtLeast
     def initialize(count) = @count = count
-    def call(trip) = trip.bookings.size >= @count
+    def call(trip, _machine) = trip.bookings.size >= @count
   end
 
   class GroupTripMachine < Sourced::Machine
@@ -52,13 +52,13 @@ module MachineAlwaysTest
     initial { command OpenTrip => Open }
 
     state Open do
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
       command Review => Reviewing
     end
 
     state Reviewing do
       entry(NotifyOrganiser) { |_trip, _evt| dispatch NotifyOrganiser }
-      always Cancelled, if: ->(trip) { trip.any?('cancelled') }
+      always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
       always Refused, if: :any_refused?
       always Confirmed, if: :all_confirmed?
       always AwaitingSuppliers
@@ -87,10 +87,39 @@ module MachineAlwaysTest
 
     state Collecting do
       always Ready, if: :enough?
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
     end
 
     final Ready
+  end
+
+  # A guard reading the configuration: region a waits for region b.
+  class WaitingMachine < Sourced::Machine
+    partition_by :trip_id
+
+    Shipping = State(:shipping)
+    AWaiting = State(:a_waiting)
+    AShipped = State(:a_shipped)
+    BShipped = State(:b_shipped)
+    Delivered = State(:delivered)
+
+    initial { command OpenTrip => Shipping }
+
+    state Shipping do
+      region :a do
+        initial { command ShipA => AWaiting }
+        state(AWaiting) { always AShipped, if: ->(_trip, machine) { machine.in?(BShipped) } }
+        final AShipped
+      end
+      region :b do
+        initial { command ShipB => BShipped }
+        final BShipped
+      end
+
+      done Delivered
+    end
+
+    final Delivered
   end
 
   # Guarded joins, and a transient state completing a region before its join.
@@ -106,11 +135,11 @@ module MachineAlwaysTest
 
     initial do
       command OpenTrip => Shipping
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
     end
 
     state Shipping do
-      command(AddBooking) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
+      command(AddBooking => BookingAdded) { |_trip, cmd| event BookingAdded, status: cmd.payload.status }
 
       region :a do
         initial { command ShipA => :a_checking }
@@ -138,7 +167,7 @@ RSpec.describe 'Sourced::Machine always' do
 
   def msg(klass, **attrs) = klass.new(payload: { trip_id: 't1', **attrs })
   def decided(machine, *commands) = machine.new(trip_id: 't1').tap { |m| commands.each { |cmd| m.decide(cmd) } }
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, trip_id: 't1') })
   def bookings(*statuses) = statuses.map { |status| msg(MA::AddBooking, status:) }
 
@@ -169,7 +198,7 @@ RSpec.describe 'Sourced::Machine always' do
         evolve(MA::BookingAdded) { |trip, evt| trip.bookings << evt.payload.status }
         initial { command MA::OpenTrip => :open }
         state(:open) do
-          command(MA::AddBooking) { |_trip, cmd| event MA::BookingAdded, status: cmd.payload.status }
+          command(MA::AddBooking => MA::BookingAdded) { |_trip, cmd| event MA::BookingAdded, status: cmd.payload.status }
           command MA::Review => :reviewing
         end
         state(:reviewing) do
@@ -190,6 +219,15 @@ RSpec.describe 'Sourced::Machine always' do
         { target: 'plenty', guard: 'MachineAlwaysTest::AtLeast' },
         { target: 'awaiting_suppliers' }
       ])
+    end
+
+    it 'gives a guard the configuration' do
+      instance = decided(MA::WaitingMachine, msg(MA::OpenTrip), msg(MA::ShipA))
+      expect(instance.machine.in?(MA::WaitingMachine::AWaiting)).to be(true)
+
+      events = instance.decide(msg(MA::ShipB))
+      expect(events.map { |e| e.transition.trigger }).to eq(['machine_always_test.ship_b', 'always', 'done'])
+      expect(instance.machine.value).to eq(MA::WaitingMachine::Delivered)
     end
 
     it "runs a transient state's entry actions when it's claimed" do
@@ -224,7 +262,7 @@ RSpec.describe 'Sourced::Machine always' do
       instance = decided(MA::ShipmentMachine, msg(MA::OpenTrip), *bookings('confirmed'), msg(MA::ShipB))
       events = instance.decide(msg(MA::ShipA))
 
-      expect(events.map { |e| e.payload.trigger }).to eq(['machine_always_test.ship_a', 'always', 'done'])
+      expect(events.map { |e| e.transition.trigger }).to eq(['machine_always_test.ship_a', 'always', 'done'])
       expect(instance.machine.value).to eq(MA::ShipmentMachine::Delivered)
     end
 
@@ -329,9 +367,35 @@ RSpec.describe 'Sourced::Machine always' do
         .to raise_error(Sourced::Machine::DefinitionError, /final state .*a can't have always/i)
     end
 
-    it 'rejects guards that are neither a Symbol nor callable' do
-      expect { machine { state(:a) { always :b, if: 'nope' }; final :b } }
-        .to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context\), got "nope"/)
+    it 'names a guard by its label:' do
+      labelled = machine do
+        state(:a) do
+          always :b, if: ->(_trip, machine) { machine.in?('a') }, label: 'outcomes in'
+          always :c, if: :enough?, label: :plenty?
+        end
+        final :b
+        final :c
+      end
+
+      expect(labelled.to_h[:states]['a'][:always]).to eq([
+        { target: 'b', guard: 'outcomes in' },
+        { target: 'c', guard: 'plenty?' }
+      ])
+      expect(labelled.to_mermaid).to include('always [outcomes in]', 'always [plenty?]')
+      expect { machine { state(:a) { always :b, label: 'x' }; final :b } }
+        .to raise_error(Sourced::Machine::DefinitionError, /label: names a guard, and there's no if:/)
+      expect { machine { state(:a) { always :b, if: :enough?, label: 1 }; final :b } }
+        .to raise_error(Sourced::Machine::DefinitionError, /label: takes a String or a Symbol, got 1/)
+    end
+
+    it "rejects a guard that isn't a Symbol, or can't take the context and the configuration" do
+      guarded = ->(guard) { machine { state(:a) { always :b, if: guard }; final :b } }
+
+      expect { guarded.('nope') }.to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context, machine\), got "nope"/)
+      expect { guarded.(->(trip) { trip }) }.to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context, machine\)/)
+      expect { guarded.(Module.new { def self.call(trip) = trip }) }.to raise_error(Sourced::Machine::DefinitionError, /#call\(context, machine\)/)
+      expect { guarded.(->(*) { true }) }.not_to raise_error
+      expect { guarded.(proc { |trip| trip }) }.not_to raise_error
     end
 
     it 'checks always targets as command targets' do
@@ -374,7 +438,7 @@ RSpec.describe 'Sourced::Machine always' do
     it "has commands produce the states their targets' always can reach" do
       nodes = Sourced::Topology.build([MA::GroupTripMachine])
       review = nodes.find { |n| n.type == 'command' && n.id == MA::Review.type }
-      types = %i[reviewing cancelled refused confirmed awaiting_suppliers].map { |name| "machine_always_test.group_trip_machine.runtime.#{name}" }
+      types = %i[reviewing cancelled refused confirmed awaiting_suppliers].map { |name| "machine_always_test.group_trip_machine.#{name}" }
 
       expect(review.produces).to contain_exactly(*types)
     end
@@ -384,8 +448,8 @@ RSpec.describe 'Sourced::Machine always' do
       join = nodes.find { |n| n.type == 'automation' && n.name == 'done(shipping)' }
       ship_a = nodes.find { |n| n.type == 'command' && n.id == MA::ShipA.type }
 
-      expect(join.produces).to eq(%w[delivered partial].map { |name| "machine_always_test.shipment_machine.runtime.#{name}" })
-      expect(ship_a.produces).to contain_exactly(*%w[a_checking a_shipped].map { |name| "machine_always_test.shipment_machine.runtime.#{name}" })
+      expect(join.produces).to eq(%w[delivered partial].map { |name| "machine_always_test.shipment_machine.#{name}" })
+      expect(ship_a.produces).to contain_exactly(*%w[a_checking a_shipped].map { |name| "machine_always_test.shipment_machine.#{name}" })
     end
   end
 end

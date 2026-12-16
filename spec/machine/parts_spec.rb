@@ -41,8 +41,9 @@ module MachinePartsTest
       evolve(Accepted) { |context, evt| context[:log] << evt.payload.by }
 
       started Queued do
-        command Accept => Approved do |_context, cmd|
+        command Accept => Approved | Accepted do |_context, cmd|
           event Accepted, by: cmd.payload.by
+          event Approved
         end
         command Reject => Rejected
         region :check, Providers::CheckMachine
@@ -123,6 +124,13 @@ RSpec.describe Sourced::Machine::Part do
       expect(payroll::OpenMachine.owner).to be(payroll)
     end
 
+    it "shares its owner's chart_owner, nested parts included" do
+      expect(payroll.chart_owner).to be(payroll)
+      expect(pending.chart_owner).to be(payroll)
+      expect(payroll::OpenMachine.chart_owner).to be(payroll)
+      expect { Class.new(described_class).chart_owner }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)
+    end
+
     it 'takes part_of first' do
       expect { Class.new(described_class) { State(:x) } }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)
       expect { Class.new(described_class) { initial {} } }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)
@@ -183,8 +191,8 @@ RSpec.describe Sourced::Machine::Part do
   end
 
   describe 'states' do
-    it "are typed under the owner's runtime prefix, with the owner's keys" do
-      expect(pending::Queued.type).to eq('machine_parts_test.payroll.runtime.pending.queued')
+    it "are typed under the owner's prefix, with the owner's keys" do
+      expect(pending::Queued.type).to eq('machine_parts_test.payroll.pending.queued')
       expect(pending::Queued.payload_attribute_names.first(2)).to eq(%i[payroll_id run])
     end
 
@@ -377,10 +385,10 @@ RSpec.describe Sourced::Machine::Part do
       end
     end
 
-    it "is Part::State, typed under the owner's runtime prefix, with the owner's keys" do
+    it "is Part::State, typed under the owner's prefix, with the owner's keys" do
       expect(pending::State).to be < Sourced::Machine::State
       expect(pending.to_state_handle).to be(pending::State)
-      expect(pending::State.type).to eq('machine_parts_test.payroll.runtime.pending')
+      expect(pending::State.type).to eq('machine_parts_test.payroll.pending')
       expect(pending::State.payload_attribute_names.first(2)).to eq(%i[payroll_id run])
       expect(pending::State.state_name).to eq(:pending)
       expect(pending::State.machine).to be(pending)
@@ -391,7 +399,7 @@ RSpec.describe Sourced::Machine::Part do
     end
 
     it "is named after its prefix's last segment, nesting under an enclosing part's type" do
-      expect(payroll::OpenMachine::State.type).to eq('machine_parts_test.payroll.runtime.unsettled.open')
+      expect(payroll::OpenMachine::State.type).to eq('machine_parts_test.payroll.unsettled.open')
       expect(payroll::OpenMachine::State.state_name).to eq(:open)
       expect(payroll::AuditMachine::State.state_name).to eq(:trail)
     end
@@ -423,12 +431,12 @@ RSpec.describe Sourced::Machine::Part do
       skip = owner.Command(:skip)
       owner.initial do
         command go => review
-        command(choose => review | nil) { |_context, _cmd| to(review) }
-        command(skip => [other, nil]) { |_context, _cmd| to(other) }
+        command(choose => review | nil) { |_context, _cmd| event(review) }
+        command(skip => [other, nil]) { |_context, _cmd| event(other) }
       end
       owner.state(other) do
         on_final other::Done => review
-        command(choose => other | review) { |_context, _cmd| to(review) }
+        command(choose => other | review) { |_context, _cmd| event(review) }
       end
       owner.state(review) { on_final review::Done => :routing }
       owner.state(:routing) { always review }
@@ -445,7 +453,7 @@ RSpec.describe Sourced::Machine::Part do
       instance = owner.new(payroll_id: 'p1')
       events = instance.decide(choose.new(payload: { payroll_id: 'p1' }))
       expect(events.map(&:class)).to eq([review::State])
-      expect(events.last.payload.entered).to eq(%w[review review.open])
+      expect(events.last.transition.entered).to eq(%w[review review.open])
     end
 
     it 'takes anything responding to to_state_handle as a target' do
@@ -485,12 +493,12 @@ RSpec.describe Sourced::Machine::Part do
       clashing = stub_const('MachinePartsTest::ClashingOwner', Class.new(Sourced::Machine) { partition_by :payroll_id })
       clashing.State(:review)
       expect { compound_part(clashing, 'review') }
-        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.runtime.review" is already MachinePartsTest::ClashingOwner:review's/)
+        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.review" is already MachinePartsTest::ClashingOwner:review's/)
 
       audit = compound_part(clashing, 'audit')
       stub_const('MachinePartsTest::ClashingOwner::AuditPart', audit)
       expect { clashing.State(:audit) }
-        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.runtime.audit" is already MachinePartsTest::ClashingOwner::AuditPart::State's/)
+        .to raise_error(Sourced::Machine::DefinitionError, /message type "machine_parts_test.clashing_owner.audit" is already MachinePartsTest::ClashingOwner::AuditPart::State's/)
     end
 
     it 'raises when two parts placed by one machine have compound states of the same name' do
@@ -535,7 +543,7 @@ RSpec.describe Sourced::Machine::Part do
     it "evolves only transitions to the part's compound state, not those straight to its sub-states" do
       projection = Class.new(Sourced::Projector::Inline) do
         context { [] }
-        evolve(MachinePartsTest::Payroll::PendingMachine) { |context, evt| context << evt.payload.entered }
+        evolve(MachinePartsTest::Payroll::PendingMachine) { |context, evt| context << evt.transition.entered }
       end
       events = decided
 
@@ -573,7 +581,8 @@ RSpec.describe Sourced::Machine::Part do
 
       expect(entered).to be_a(pending::State)
       expect(pending::State === entered).to be(true)
-      expect(entered.payload.to_h).to include(payroll_id: 'p1', run: 1, target: 'pending', entered: %w[pending pending.queued])
+      expect(entered.payload.to_h).to eq(payroll_id: 'p1', run: 1)
+      expect(entered.transition).to have_attributes(target: 'pending', entered: %w[pending pending.queued])
       expect(payroll.load(store:, **keys).value).to eq(pending::State => { pending::Queued => { check: :initial } })
     end
 
@@ -582,7 +591,7 @@ RSpec.describe Sourced::Machine::Part do
 
       expect(result.events.map(&:class)).to eq([pending::Accepted, pending::Approved, payroll::Done])
       expect(pending::Approved === result.events[1]).to be(true)
-      expect(result.events[1].type).to eq('machine_parts_test.payroll.runtime.pending.approved')
+      expect(result.events[1].type).to eq('machine_parts_test.payroll.pending.approved')
       expect(payroll.load(store:, **keys).value).to eq(payroll::Done)
     end
 

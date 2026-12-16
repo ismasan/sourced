@@ -30,10 +30,10 @@ Gem::Specification.new do |spec|
   spec.require_paths = ['lib']
 
   spec.add_dependency 'async'
-  spec.add_dependency 'plumb', '>= 0.4.1'
+  spec.add_dependency 'plumb', '>= 0.5.0'
   spec.add_dependency 'sequel'
   spec.add_dependency 'sqlite3', '>= 2.10.2'
-  spec.add_dependency 'sourced-message', '>= 0.6.0'
+  spec.add_dependency 'sourced-message', '>= 0.6.2'
   spec.add_dependency 'sourced-component', '~> 0.1', '>= 0.1.6'
 
   # For more information and examples about making a new gem, check out our

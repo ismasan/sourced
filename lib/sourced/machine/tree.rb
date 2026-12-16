@@ -117,11 +117,83 @@ module Sourced
         [node, *node.regions.flat_map { |region| region.compound? ? default_entry(region.start_node) : NONE }]
       end
 
+      # Every transition the definition declares, as +[source, target, history]+
+      # (+target+ placed, +history+ the {History} it targets, or nil):
+      # commands, +on+, +children_done+, +always+, +done+, a state's child's
+      # +on_done+, mounted parts' +on_final+ (from the mounted final), and
+      # +stopped+ (from each other top-level state).
+      # @return [Array(PlacedNode, PlacedNode, History | nil)]
+      def transitions
+        @transitions ||= begin
+          triples = all_nodes.flat_map do |node|
+            definitions = node.commands.values + node.ons.values + node.children_joins.map(&:definition)
+            targets = definitions.flat_map(&:state_targets) + (node.always + node.dones).map(&:target) +
+                      node.invokes.flat_map { |spec| spec.on_done.values }
+            own = targets.map { |handle| [node, resolve(node, handle), (handle in History) ? handle : nil] }
+            mounted = node.regions.flat_map do |region|
+              region.on_final.map { |final, handle| [region.nodes.fetch(final), resolve(node, handle), (handle in History) ? handle : nil] }
+            end
+            own + mounted
+          end
+          if @top.stop_state
+            stop = root.nodes.fetch(@top.stop_state)
+            triples += root.nodes.each_value.reject { |node| node.equal?(stop) }.map { |node| [node, stop, nil] }
+          end
+          triples.freeze
+        end
+      end
+
+      # The classes of the events that can enter +node+: a transition's
+      # target's, for the states it enters (the path down to the target from
+      # the region holding both ends, and the target's default entry, or any
+      # state below it for a {History}), and a child's +Started+ for what
+      # starting it enters.
+      # @param node [PlacedNode]
+      # @return [Array<Class>]
+      def entered_by(node) = (@entered_by ||= entering_classes).fetch(node, NONE)
+
+      # The innermost region holding both ends of a transition: what it
+      # exits and enters is below it.
+      # @return [PlacedRegion, nil]
+      def domain(source, target)
+        lineage = target.region.lineage
+        source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+      end
+
+      # The states a transition enters down to +target+ from +domain+,
+      # outermost first.
+      # @return [Array<PlacedNode>]
+      def entry_chain(target, domain)
+        chain = [target]
+        chain.unshift(chain.first.region.parent) until chain.first.region.equal?(domain)
+        chain
+      end
+
       # @param handle [State] a state of the root region
       # @return [Array<String>] the paths starting at +handle+ enters
       def default_entry_paths(handle) = default_entry(root.nodes.fetch(handle)).map(&:path)
 
       private
+
+      def entering_classes
+        entering = Hash.new { |h, k| h[k] = [] }
+        transitions.each do |source, target, history|
+          next unless (region = domain(source, target))
+
+          below = history ? descendants(target) : default_entry(target).drop(1)
+          (entry_chain(target, region) + below).each { |node| entering[node] << target.key }
+        end
+        if (started = @top.start_state)
+          default_entry(root.nodes.fetch(started)).each { |node| entering[node] << @top::Started }
+        end
+        entering.transform_values { |classes| classes.uniq.freeze }
+      end
+
+      # Every state placed below +node+, at any depth.
+      def descendants(node)
+        node.regions.flat_map { |region| region.nodes.values.flat_map { |child| [child, *descendants(child)] } }
+      end
+
 
       def resolve!(node, handle)
         placements = placements(handle)

@@ -81,6 +81,9 @@ module Sourced
                    "#{schema.keys.join(', ')}, so no partition is ever created"
     end
 
+    # @return [Array<Symbol>] the payload attributes +klass+ can't be built without
+    def required_attributes(klass) = (klass::Payload._schema.resolve({}).errors || {}).keys.map(&:to_sym)
+
     # @return [Hash{Symbol => Array(Plumb::Composable, Boolean)}] each payload
     #   attribute's type, and whether it's optional
     def attributes_of(klass)

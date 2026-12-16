@@ -28,8 +28,9 @@ module MachinePartitionTest
       evolve(NoteAdded) { |context, evt| context[:notes] << evt.payload.text }
 
       initial do
-        command AddNote => Open do |_context, cmd|
+        command AddNote => Open | NoteAdded do |_context, cmd|
           event NoteAdded, text: cmd.payload.text
+          event Open
         end
       end
 
@@ -83,16 +84,12 @@ module MachinePartitionTest
   class LineNotes < Sourced::Machine
     partition_by :order_id, :line_id
 
-    Note = Command(:note)
     Misnote = Command(:misnote)
-    Unindexed = Command(:unindexed)
     Noted = Event(:noted)
 
     initial do
-      command(Note) { |_context, _cmd| event OrderNoted }
       # Puts another line's id in an event declaring the key.
-      command(Misnote) { |_context, _cmd| event Noted, line_id: 'l2' }
-      command(Unindexed) { |_context, _cmd| event LineNotedUnindexed }
+      command(Misnote => Noted) { |_context, _cmd| event Noted, line_id: 'l2' }
     end
   end
 end
@@ -185,14 +182,24 @@ RSpec.describe 'Sourced::Machine partition' do
     let(:instance) { mod::LineNotes.new(order_id: 'o1', line_id: 'l1') }
     let(:keys) { { order_id: 'o1', line_id: 'l1' } }
 
-    it "raises for an event that doesn't declare every partition key" do
-      expect { instance.decide(mod::LineNotes::Note.new(payload: keys)) }
-        .to raise_error(Sourced::Machine::InvalidEventError, /OrderNoted doesn't declare partition key line_id as a reference/)
+    # A machine of LineNotes' keys whose handler declares +output+.
+    def declaring(output)
+      Class.new(Sourced::Machine) do
+        partition_by :order_id, :line_id
+        consumer_group "machine_partition_test.declaring_#{SecureRandom.hex(4)}"
+        go = Command(:go)
+        initial { command(go => output) { |_context, _cmd| event output } }
+      end
     end
 
-    it 'raises for an event declaring a partition key, but not as a reference' do
-      expect { instance.decide(mod::LineNotes::Unindexed.new(payload: keys)) }
-        .to raise_error(Sourced::Machine::InvalidEventError, /LineNotedUnindexed doesn't declare partition key line_id as a reference/)
+    it "refuses to declare an event that doesn't declare every partition key" do
+      expect { declaring(mod::OrderNoted).validate! }
+        .to raise_error(Sourced::Machine::DefinitionError, /output MachinePartitionTest::OrderNoted must declare line_id/)
+    end
+
+    it 'refuses to declare an event declaring a partition key, but not as a reference' do
+      expect { declaring(mod::LineNotedUnindexed).validate! }
+        .to raise_error(Sourced::Machine::DefinitionError, /LineNotedUnindexed declares line_id, but not as a reference/)
     end
 
     it "raises for an event declaring another partition's key value" do

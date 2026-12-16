@@ -45,7 +45,7 @@ module MachineTopologyTest
       entry(Remind) { |_s, _evt| dispatch Remind }
       # Its commands are declared, whatever the block does.
       after('1h' => Cancel | nil) { |_s, _evt| nil }
-      command(Note) { |_s, _cmd| event Noted }
+      command(Note => Noted) { |_s, _cmd| event Noted }
       command AddLeg, starts: LegMachine
       command Book => Booked
       command Cancel => Cancelled
@@ -72,8 +72,8 @@ module MachineTopologyTest
   RSpec.describe 'Sourced::Machine topology' do
     def t(name) = "machine_topology_test.#{name}"
 
-    def trip(name) = t("trip_machine.runtime.#{name}")
-    def leg(name) = t("leg_machine.runtime.#{name}")
+    def trip(name) = t("trip_machine.#{name}")
+    def leg(name) = t("leg_machine.#{name}")
 
     describe 'Sourced::Topology.build' do
       let(:nodes) { Sourced::Topology.build([TripMachine, LegMachine]) }
@@ -81,14 +81,14 @@ module MachineTopologyTest
       def command(name) = nodes.find { |n| n.type == 'command' && n.id == t(name) }
       def automation(name) = nodes.find { |n| n.type == 'automation' && n.name == name }
 
-      it "has commands produce their targets' state classes and started children, not data events" do
+      it "has commands produce their targets' state classes, data events and started children" do
         expect(command(:open).produces).to eq([trip(:opened)])
-        expect(command(:note).produces).to eq([])
-        expect(command(:add_leg).produces).to eq([t('leg_machine.runtime.child.started')])
+        expect(command(:note).produces).to eq([t(:noted)])
+        expect(command(:add_leg).produces).to eq([t('leg_machine.machine.started')])
         expect(command(:cancel).produces).to eq([trip(:cancelled)])
         # Reaching a root final finishes the child, which its parent's joins consume.
-        expect(command(:confirm).produces).to eq([leg(:confirmed), t('leg_machine.runtime.child.finished')])
-        expect(command('leg_machine.runtime.child.stop').produces).to eq([leg(:dropped), t('leg_machine.runtime.child.finished')])
+        expect(command(:confirm).produces).to eq([leg(:confirmed), t('leg_machine.machine.finished')])
+        expect(command('leg_machine.machine.stop').produces).to eq([leg(:dropped), t('leg_machine.machine.finished')])
       end
 
       it 'describes actions, joins and stopping children as automations, consuming the states that run them' do
@@ -97,7 +97,7 @@ module MachineTopologyTest
         expect(automation('exit(booked)')).to have_attributes(consumes: [trip(:cancelled), trip(:done)], produces: [t(:archive)])
         expect(automation('done(booked)')).to have_attributes(consumes: [trip(:paid), trip(:shipped)], produces: [trip(:done)])
         expect(automation('stop(MachineTopologyTest::LegMachine)')).to have_attributes(
-          consumes: [trip(:cancelled)], produces: [t('leg_machine.runtime.child.stop')]
+          consumes: [trip(:cancelled)], produces: [t('leg_machine.machine.stop')]
         )
       end
 
@@ -123,13 +123,13 @@ module MachineTopologyTest
         end
         nodes = Sourced::Topology.build([machine])
         stop = nodes.find { |n| n.type == 'automation' && n.name == 'stop(MachineTopologyTest::LegMachine)' }
-        invoking = ->(name) { t("invoking.runtime.#{name}") }
+        invoking = ->(name) { t("invoking.#{name}") }
 
         # Not :noted, which moves within :waiting's region without leaving it.
         expect(stop.consumes).to contain_exactly(invoking.call(:booked), invoking.call(:cancelled))
         start = nodes.find { |n| n.type == 'automation' && n.name == 'start(MachineTopologyTest::LegMachine)' }
         expect(start).to have_attributes(id: "waiting-start-#{LegMachine.group_id}-#{machine.group_id}-aut",
-                                         consumes: [invoking.call(:waiting)], produces: [leg('child.started')])
+                                         consumes: [invoking.call(:waiting)], produces: [leg('machine.started')])
       end
 
       it "produces the Started of the children every kind of handler starts, parts' too" do
@@ -147,27 +147,27 @@ module MachineTopologyTest
         machine.class_exec do
           state :opened do
             region :lines, lines
-            on(Settled => :settled, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1' }
-            command(Book => :settled, starts: LegMachine | nil) { |_s, _cmd| nil }
+            on(Settled => :settled, starts: LegMachine) { |_s, _evt| start LegMachine, leg_id: 'l1'; event :settled }
+            command(Book => :settled, starts: LegMachine | nil) { |_s, _cmd| nil; event :settled }
           end
           state :settled do
-            children_done(LegMachine => :done, starts: LegMachine) { |_s| start LegMachine, leg_id: 'l2' }
+            children_done(LegMachine => :done, starts: LegMachine) { |_s| start LegMachine, leg_id: 'l2'; event :done }
           end
           final :done
         end
         nodes = Sourced::Topology.build([machine])
         find = ->(type, name) { nodes.find { |n| n.type == type && (n.id == name || n.name == name) } }
-        started = leg('child.started')
-        starting = ->(name) { t("starting.runtime.#{name}") }
+        started = leg('machine.started')
+        starting = ->(name) { t("starting.#{name}") }
 
         expect(find.call('command', t(:add_leg)).produces).to eq([started])
         expect(find.call('command', t(:book)).produces).to eq([starting.call(:settled), started])
         expect(find.call('automation', 'on(opened, Settled)').produces).to eq([starting.call(:settled), started])
         expect(find.call('automation', "children_done(#{LegMachine.name})")).to have_attributes(
-          consumes: [leg('child.finished')], produces: [starting.call(:done), started]
+          consumes: [leg('machine.finished')], produces: [starting.call(:done), started]
         )
         expect(find.call('automation', 'stop(MachineTopologyTest::LegMachine)')).to have_attributes(
-          consumes: [t('starting.runtime.lines.closed')], produces: [leg('child.stop')]
+          consumes: [t('starting.lines.closed')], produces: [leg('machine.stop')]
         )
       end
 
@@ -191,13 +191,13 @@ module MachineTopologyTest
         nodes = Sourced::Topology.build([outer])
         confirm = nodes.find { |n| n.type == 'command' && n.id == t(:confirm) }
 
-        expect(confirm.produces).to eq([t('outer.runtime.busy.finished'), t('outer.runtime.done')])
+        expect(confirm.produces).to eq([t('outer.busy.finished'), t('outer.done')])
       end
 
       it 'includes state classes and child events' do
         events = nodes.select { |n| n.type == 'event' }.map(&:id)
-        expect(events).to include(trip(:opened), t('leg_machine.runtime.child.started'), leg(:confirmed))
-        expect(events).not_to include(t(:noted)) # a data event TripMachine doesn't evolve
+        expect(events).to include(trip(:opened), t('leg_machine.machine.started'), leg(:confirmed))
+        expect(events).to include(t(:noted)) # a data event its command declares
       end
     end
 

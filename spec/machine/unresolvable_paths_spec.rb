@@ -24,7 +24,10 @@ RSpec.describe 'Sourced::Machine stored paths that no longer resolve' do
 
   # A stored event from a definition that had a state at +gone+.
   def stored(entered: %w[opened], exited: [])
-    machine::Opened.new(payload: { doc_id: 'd1', trigger: 'x', source: 'initial', target: entered.last, exited:, entered: })
+    machine::Opened.new(
+      payload: { doc_id: 'd1' },
+      metadata: Sourced::Machine::Transitional.metadata(trigger: 'x', source: 'initial', target: entered.last, exited:, entered:)
+    )
   end
 
   def error_for(event) = /no state at "gone" \(#{Regexp.escape(event.type)} #{event.id}\)/

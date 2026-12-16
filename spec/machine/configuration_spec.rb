@@ -71,7 +71,7 @@ RSpec.describe Sourced::Machine::Configuration do
   # What a projection keeps: the active states' paths, from each state event's exited and entered.
   def tracked(events, paths = [])
     events.select { |evt| machine.transition_classes.include?(evt.class) }
-          .reduce(paths) { |acc, evt| (acc - evt.payload.exited) | evt.payload.entered }
+          .reduce(paths) { |acc, evt| (acc - evt.transition.exited) | evt.transition.entered }
   end
 
   it 'is at the initial position with no paths' do

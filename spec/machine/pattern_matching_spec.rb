@@ -92,6 +92,7 @@ end
 
 module MachinePatternMatchingTest
   M = OrderMachine
+  Settled = OrderMachine::Delivered | OrderMachine::Cancelled
 
   RSpec.describe 'Pattern matching on a machine' do
     def config(*paths) = M.configuration(paths)
@@ -142,8 +143,29 @@ module MachinePatternMatchingTest
         expect((config('placed') in M::Delivery)).to be(false)
       end
 
+      it 'matches as a union of states, when any of them does' do
+        shipping = M::Packed | M::Delivery
+
+        expect((config('cancelled') in Settled)).to be(true)
+        expect((config('placed', 'placed.shipping.packed') in Settled)).to be(false)
+        expect((config('placed', 'placed.shipping.packed') in ^shipping)).to be(true)
+        expect(Settled === M.new(order_id: 'o1')).to be(false)
+        expect(case config('cancelled') when Settled then :settled end).to eq(:settled)
+      end
+
+      it 'answers in? for a union' do
+        settled = M::Delivered | M::Cancelled | nil
+
+        expect(config('cancelled').in?(settled)).to be(true)
+        expect(config('placed', 'placed.shipping.packed').in?(settled)).to be(false)
+        expect(config('placed', 'placed.shipping.packed').in?(M::Packed | M::Delivery)).to be(true)
+      end
+
       it 'matches its own events, as a class' do
-        event = M::Placed.new(payload: { order_id: 'o1', trigger: 'x', source: 'initial', target: 'placed', exited: [], entered: ['placed'] })
+        event = M::Placed.new(
+          payload: { order_id: 'o1' },
+          metadata: Sourced::Machine::Transitional.metadata(trigger: 'x', source: 'initial', target: 'placed', exited: [], entered: ['placed'])
+        )
         expect(M::Placed === event).to be(true)
         expect(M::Cancelled === event).to be(false)
         expect(M::Placed === M::Placed).to be(true)

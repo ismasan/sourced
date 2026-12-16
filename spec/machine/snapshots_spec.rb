@@ -56,6 +56,25 @@ module MachineSnapshotSpec
     state(:closed) { command Open => :opened }
   end
 
+  Count = Sourced::Command.define('machine_snapshot_spec.count') do
+    reference :door_id, String
+    attribute :amount, Integer
+  end
+
+  # Its state carries data, kept in the entering event a snapshot stores.
+  class Tally < Sourced::Machine
+    partition_by :door_id
+    snapshot every: 1, version: 1
+    context { { amounts: [] } }
+
+    Counted = State(:counted) { attribute :amount, Integer }
+
+    evolve(Counted) { |tally, evt| tally[:amounts] << evt.payload.amount }
+
+    initial { command(Count => Counted) { |_tally, cmd| event Counted, amount: cmd.payload.amount } }
+    state(Counted) { command(Count => Counted) { |_tally, cmd| event Counted, amount: cmd.payload.amount } }
+  end
+
   include MachineAcceptanceHoliday
 
   RSpec.describe 'Machine snapshots' do
@@ -186,6 +205,19 @@ module MachineSnapshotSpec
           store.update_schedule!
           router.drain
         end
+      end
+
+      it "restores a state's data with the event that entered it" do
+        instance = Tally.new(door_id: 'd1')
+        [3, 5].each { |amount| instance.evolve(instance.decide(Count.new(payload: { door_id: 'd1', amount: }))) }
+        json = encode(Tally, instance.snapshot_state)
+        restored = Tally.snapshot_instance({ door_id: 'd1' }, Sourced::Snapshot.new(position: 0, first: decode(Tally, json)))
+
+        entered = restored.machine.entered_by
+        expect(entered).to be_a(Tally::Counted)
+        expect(entered.payload.amount).to eq(5)
+        expect(entered.transition).to eq(instance.machine.entered_by.transition)
+        expect(observed(restored)).to eq(observed(instance))
       end
 
       it 'restores a machine with parallel regions, done joins and a timer as a full replay would' do

@@ -37,15 +37,15 @@ module MachineExternalEventsTest
     state Placed do
       on PaymentCaptured => Paid
       on PaymentFailed => Retrying | Failed do |order, _evt|
-        to(order[:retries] < 3 ? Retrying : Failed)
+        event(order[:retries] < 3 ? Retrying : Failed)
       end
     end
 
     state Retrying do
       on PaymentCaptured => Paid
-      on PaymentFailed => Retrying | Failed do |order, evt|
+      on PaymentFailed => Retrying | Failed | Noted do |order, evt|
         event Noted, order_id: evt.payload.order_id
-        to(order[:retries] < 3 ? Retrying : Failed)
+        event(order[:retries] < 3 ? Retrying : Failed)
       end
     end
 
@@ -112,6 +112,18 @@ module MachineExternalEventsTest
     final Done
   end
 
+  # Reacts to another machine's states.
+  class DispatchMachine < Sourced::Machine
+    partition_by :order_id
+
+    Packing = State(:packing)
+    Held = State(:held)
+
+    initial { on OrderMachine::Paid => Packing }
+    state(Packing) { on OrderMachine::Retrying => Held }
+    state(Held) { on OrderMachine::Paid => Packing }
+  end
+
   class Payments < Sourced::Decider
     partition_by :order_id
 
@@ -127,7 +139,7 @@ RSpec.describe 'Sourced::Machine external events' do
   MX = MachineExternalEventsTest
 
   def msg(klass, **attrs) = klass.new(payload: { order_id: 'o1', **attrs })
-  def summary(events) = events.map { |e| [e.class, e.payload.to_h] }
+  def summary(events) = events.map { |e| [e.class, e.payload.to_h, local_metadata(e)] }
   def moves(machine, *transitions) = summary(transitions.map { |trigger, opts| moved(machine, trigger, **opts, order_id: 'o1') })
   def guard = Sourced::ConsistencyGuard.new(selector: Sourced::Selector::NONE, last_position: 0)
 
@@ -163,7 +175,7 @@ RSpec.describe 'Sourced::Machine external events' do
       targets = failures.map do |failed|
         instance.evolve([failed])
         events = instance.__decide_on(failed)
-        events.find { |e| e.class < Sourced::Machine::State }.payload.target
+        events.find { |e| e.class < Sourced::Machine::State }.transition.target
       end
       expect(targets).to eq(%w[retrying retrying failed])
     end
@@ -207,7 +219,7 @@ RSpec.describe 'Sourced::Machine external events' do
     it 'lets every deepest active state take it, in definition order, then runs eventless steps' do
       receiving = appended(MX::WarehouseMachine, [], msg(MX::PaymentCaptured, amount: '1'))
       stocked = appended(MX::WarehouseMachine, receiving, msg(MX::Stocked))
-      expect(stocked.map { |e| e.payload.target }).to eq(%w[receiving.stock.in_stock receiving.packing.packing])
+      expect(stocked.map { |e| e.transition.target }).to eq(%w[receiving.stock.in_stock receiving.packing.packing])
 
       packed = appended(MX::WarehouseMachine, receiving + stocked, msg(MX::Packed))
       expect(summary(packed)).to eq(moves(
@@ -218,15 +230,36 @@ RSpec.describe 'Sourced::Machine external events' do
       ))
     end
 
+    it "moves on another machine's state, entered again or not, and not on replay" do
+      captured = msg(MX::PaymentCaptured, amount: '1')
+      order = placed + appended(MX::OrderMachine, placed, captured)
+      paid = order.last
+      expect(paid).to be_a(MX::OrderMachine::Paid)
+
+      packing = appended(MX::DispatchMachine, [], paid)
+      expect(packing.map(&:class)).to eq([MX::DispatchMachine::Packing])
+      expect(packing.first.transition.trigger).to eq('machine_external_events_test.order_machine.paid')
+
+      retrying = appended(MX::OrderMachine, placed, msg(MX::PaymentFailed)).last
+      held = appended(MX::DispatchMachine, packing, retrying)
+      expect(held.map(&:class)).to eq([MX::DispatchMachine::Held])
+      expect(appended(MX::DispatchMachine, packing + held, paid).map(&:class)).to eq([MX::DispatchMachine::Packing])
+
+      expect(appended(MX::DispatchMachine, [], paid, replaying: true)).to eq([])
+      replayed = MX::DispatchMachine.new(order_id: 'o1').tap { it.evolve(order + packing + [captured]) }
+      expect(replayed.machine.value).to eq(MX::DispatchMachine::Packing)
+      expect(MX::DispatchMachine.handled_events).to eq([MX::OrderMachine::Paid, MX::OrderMachine::Retrying])
+    end
+
     it "runs a part's on in its owner's partition, appending the part's states" do
       placed = history_of(MX::CheckoutMachine, msg(MX::PlaceOrder))
       failed = appended(MX::CheckoutMachine, placed, msg(MX::PaymentFailed))
       expect(failed.map(&:class)).to eq([MX::CheckoutMachine::PaymentMachine::Authorizing])
-      expect(failed.first.type).to eq('machine_external_events_test.checkout_machine.runtime.payment.authorizing')
+      expect(failed.first.type).to eq('machine_external_events_test.checkout_machine.payment.authorizing')
       expect(failed.first.payload.order_id).to eq('o1')
 
       captured = appended(MX::CheckoutMachine, placed + failed, msg(MX::PaymentCaptured, amount: '1'))
-      expect(captured.map { |e| e.payload.target }).to eq(%w[placed.payment.captured done])
+      expect(captured.map { |e| e.transition.target }).to eq(%w[placed.payment.captured done])
     end
   end
 
@@ -254,11 +287,20 @@ RSpec.describe 'Sourced::Machine external events' do
       expect { unkeyed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /on event .*Unkeyed must declare order_id/)
     end
 
-    it "rejects commands, state classes and children's messages" do
+    it "rejects commands, its own states, its parts' states and children's messages" do
       expect { machine { initial { on MX::Ship => :done }; final :done } }
         .to raise_error(Sourced::Machine::DefinitionError, /on takes an event/)
-      expect { machine { initial { on MX::OrderMachine::Paid => :done }; final :done } }
-        .to raise_error(Sourced::Machine::DefinitionError, /state/)
+      expect { machine { initial { on MX::OrderMachine::Paid => :done }; final :done } }.not_to raise_error
+      expect { machine { a = State(:a); state(a) { on a => :done }; final :done } }
+        .to raise_error(Sourced::Machine::DefinitionError, /on .*:a: its own state/)
+      owner = machine { final :done }
+      part = Class.new(Sourced::Machine::Part) do
+        def self.name = 'MachineExternalEventsTest::Checks::Pay'
+        part_of owner
+        final :captured
+      end
+      expect { owner.class_eval { state(:refunding) { on part::Captured => :done } } }
+        .to raise_error(Sourced::Machine::DefinitionError, /on .*Captured: its own state/)
       child = Class.new(Sourced::Machine) do
         def self.name = 'MachineExternalEventsTest::Child'
         partition_by :order_id, :line_id
@@ -286,7 +328,7 @@ RSpec.describe 'Sourced::Machine external events' do
       on = MX::OrderMachine.to_h[:states]['placed'][:on]
       expect(on['machine_external_events_test.payment_captured']).to eq(
         kind: 'event', event: 'machine_external_events_test.payment_captured', label: 'PaymentCaptured',
-        targets: ['paid'], optional: false, auto: true, starts: [], starts_optional: false
+        targets: ['paid'], outputs: [], optional: false, auto: true, starts: [], starts_optional: false
       )
       expect(MX::OrderMachine.to_h[:states]['paid'][:on]['machine_external_events_test.ship']).to include(kind: 'command')
     end
@@ -300,10 +342,10 @@ RSpec.describe 'Sourced::Machine external events' do
       on = nodes.find { |n| n.type == 'automation' && n.name == 'on(receiving.packing.packing, Packed)' }
       expect(on).to have_attributes(
         consumes: ['machine_external_events_test.packed'],
-        produces: ['machine_external_events_test.warehouse_machine.runtime.packed']
+        produces: ['machine_external_events_test.warehouse_machine.packed']
       )
       expect(nodes.find { |n| n.type == 'automation' && n.name == 'on(initial, PaymentCaptured)' })
-        .to have_attributes(produces: ['machine_external_events_test.warehouse_machine.runtime.receiving'])
+        .to have_attributes(produces: ['machine_external_events_test.warehouse_machine.receiving'])
       expect(nodes.find { |n| n.type == 'event' && n.id == 'machine_external_events_test.packed' }).not_to be_nil
     end
   end
@@ -327,7 +369,7 @@ RSpec.describe 'Sourced::Machine external events' do
       expect(snapshot.value).to eq(MX::OrderMachine::Paid)
       expect(snapshot.context[:captured]).to eq('10')
       paid = store.read_all(limit: 100).messages.find { |m| m.instance_of?(MX::OrderMachine::Paid) }
-      expect(paid.payload.trigger).to eq(MX::PaymentCaptured.type)
+      expect(paid.transition.trigger).to eq(MX::PaymentCaptured.type)
       expect(paid_count).to eq(1)
 
       store.stop_consumer_group(MX::OrderMachine)

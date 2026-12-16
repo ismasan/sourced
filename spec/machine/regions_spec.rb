@@ -69,8 +69,9 @@ module MachineRegionsTest
     evolve(ShippingNoted) { |order, evt| order.notes << evt.class }
 
     initial do
-      command PlaceOrder => Placed do |_order, cmd|
+      command PlaceOrder => Placed | OrderPlaced do |_order, cmd|
         event OrderPlaced, total: cmd.payload.total
+        event Placed
       end
     end
 
@@ -80,21 +81,21 @@ module MachineRegionsTest
       command Pause => Paused
       command Restart => Placed                            # re-enters itself
       command Rush => Packed                               # below itself
-      command(Hold) { |_order, _cmd| event OrderHeld }
+      command(Hold => OrderHeld) { |_order, _cmd| event OrderHeld }
 
       region :payment do
         initial do
-          command StartPayment => Charging | Rejected do |order, cmd|
+          command StartPayment => Charging | Rejected | PaymentRejected | PaymentInfoAdded do |order, cmd|
             if order.total == '0'
               event PaymentRejected, reason: 'zero total'
-              to Rejected
+              event Rejected
             else
               event PaymentInfoAdded, card: cmd.payload.card
-              to Charging
+              event Charging
             end
           end
           command Expedite => Charging
-          command(Note) { |order, _cmd| event PaymentNoted, seen: order.notes.size.to_s }
+          command(Note => PaymentNoted) { |order, _cmd| event PaymentNoted, seen: order.notes.size.to_s }
         end
 
         state Charging do
@@ -114,18 +115,18 @@ module MachineRegionsTest
 
       region :shipping do
         initial do
-          command PackItem => Packed | nil do |order, cmd|
+          command PackItem => Packed | nil | ItemPacked do |order, cmd|
             event ItemPacked, sku: cmd.payload.sku
-            to Packed if order.packed.size.to_s == cmd.payload.count
+            event Packed if order.packed.size.to_s == cmd.payload.count
           end
           command Expedite => Packed
-          command(Note) { |order, _cmd| event ShippingNoted, seen: order.notes.size.to_s }
-          command(Abort) { |_order, _cmd| event ShippingAborted }
+          command(Note => ShippingNoted) { |order, _cmd| event ShippingNoted, seen: order.notes.size.to_s }
+          command(Abort => ShippingAborted) { |_order, _cmd| event ShippingAborted }
         end
 
         state Packed do
           command DispatchShipment => Dispatched
-          command(Hold) { |_order, _cmd| event ShippingHeld }  # deeper than Placed's Hold
+          command(Hold => ShippingHeld) { |_order, _cmd| event ShippingHeld }  # deeper than Placed's Hold
         end
 
         final Dispatched
@@ -385,7 +386,7 @@ RSpec.describe 'Sourced::Machine regions' do
       append = actions.find { |a| Sourced::Actions::Append === a && a.guard }
 
       expect(source).to eq(command)
-      expect(append.messages.map { |m| m.payload.trigger }).to eq([CapturePayment.type, 'done'])
+      expect(append.messages.map { |m| m.transition.trigger }).to eq([CapturePayment.type, 'done'])
       expect(append.guard).to eq(guard)
     end
 
@@ -495,7 +496,7 @@ RSpec.describe 'Sourced::Machine regions' do
       expect(value).to eq(M::Completed)
       # The capture and the join, then Charging's exit, Captured's entry and Placed's exit.
       expect(types.last(6)).to eq(%w[
-                                    capture_payment order_machine.runtime.captured order_machine.runtime.completed void_payment send_receipt notify_order_closed
+                                    capture_payment order_machine.captured order_machine.completed void_payment send_receipt notify_order_closed
                                   ])
     end
   end

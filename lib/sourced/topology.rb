@@ -199,7 +199,7 @@ module Sourced
         next if node.initial?
 
         entering = [node.key.type]
-        leaving = transitions.select { |source, target| exits?(source, target, node) }.map { |_, target| target.key.type }.uniq
+        leaving = transitions.select { |source, target| exits?(machine.tree, source, target, node) }.map { |_, target| target.key.type }.uniq
         timed = node.afters.flat_map { |timer| timer.commands.map(&:type) }
         entry_dispatched = (dispatched_by.call(node.entries) + timed).uniq
         automation.call(node.path, node.path, "actions(#{node.path})", entering, entry_dispatched) if entry_dispatched.any?
@@ -243,32 +243,15 @@ module Sourced
     # mounted parts' +on_final+, and +stopped+ (from each top-level state).
     # @api private
     def self.machine_transitions(machine)
-      tree = machine.tree
-      pairs = tree.all_nodes.flat_map do |node|
-        definitions = node.commands.values + node.ons.values + node.children_joins.map(&:definition)
-        targets = definitions.flat_map(&:state_targets)
-        targets += (node.always + node.dones).map(&:target)
-        targets += node.invokes.flat_map { |spec| spec.on_done.values }
-        own = targets.map { |handle| [node, tree.resolve(node, handle)] }
-        mounted = node.regions.flat_map do |region|
-          region.on_final.map { |final, handle| [region.nodes.fetch(final), tree.resolve(node, handle)] }
-        end
-        own + mounted
-      end
-      if machine.stop_state
-        stop = tree.root.nodes.fetch(machine.stop_state)
-        pairs += tree.root.nodes.each_value.reject { |node| node.equal?(stop) }.map { |node| [node, stop] }
-      end
-      pairs
+      machine.tree.transitions.map { |source, target, _| [source, target] }
     end
 
     # Whether a transition from +source+ to +target+ can leave +node+, by the
     # runtime's rule ({Machine::Runtime#transition_sets}): it leaves what is
     # active below the innermost region holding both, on +source+'s side.
     # @api private
-    def self.exits?(source, target, node)
-      lineage = target.region.lineage
-      domain = source.regions.find { |r| lineage.include?(r) } || source.region.lineage.find { |r| lineage.include?(r) }
+    def self.exits?(tree, source, target, node)
+      domain = tree.domain(source, target)
       return false unless domain && node.region.lineage.include?(domain)
 
       # Active together with +source+: the same branch where their regions meet.
@@ -284,12 +267,12 @@ module Sourced
     end
 
     # What a handler appends: the states it moves to (and on, through the
-    # +always+ closure), its machine's +Finished+ when one is a root final, and
-    # the +Started+ of the children it declares. Its data events aren't edges.
+    # +always+ closure), the data events it declares, its machine's +Finished+
+    # when one is a root final, and the +Started+ of the children it declares.
     # @api private
     def self.handler_produces(machine, definition)
       reached = eventless_closure(machine, definition.state_targets)
-      types = reached.map(&:type)
+      types = reached.map(&:type) + definition.outputs.map(&:type)
       # Reaching a root final finishes a child machine.
       if machine.__finished_class && reached.any? { |handle| machine.root.nodes[handle]&.final? }
         types << machine.__finished_class.type

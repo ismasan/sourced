@@ -104,25 +104,26 @@ module MachineTest
     evolve(ItemAdded) { |cart, evt| cart.add(evt.payload.sku, evt.payload.qty, evt.payload.unit_price) }
 
     initial do
-      command OpenCart => Open do |_cart, cmd|
+      command OpenCart => Open | CartOpened do |_cart, cmd|
         event CartOpened, currency: cmd.payload.currency
+        event Open
       end
     end
 
     state Open do
       exit(ReleaseStock) { |cart, _transition| dispatch ReleaseStock, skus: cart.items.keys }
 
-      command AddItem do |_cart, cmd|
+      command AddItem => ItemAdded do |_cart, cmd|
         event ItemAdded, sku: cmd.payload.sku, qty: cmd.payload.qty, unit_price: cmd.payload.unit_price
       end
 
-      command Checkout => Ordered | Rejected do |cart, _cmd|
+      command Checkout => Ordered | Rejected | CheckoutRejected | CheckedOut do |cart, _cmd|
         if cart.empty?
           event CheckoutRejected, reason: 'empty'
-          to Rejected
+          event Rejected
         else
           event CheckedOut, total: cart.total
-          to Ordered
+          event Ordered
         end
       end
     end
@@ -172,8 +173,9 @@ module MachineTest
     evolve(NoteTaken) { |s, evt| s[:note] = evt.payload.note }
 
     initial do
-      command Ping => :pinged do |_s, cmd|
+      command Ping => [:pinged, NoteTaken] do |_s, cmd|
         event NoteTaken, note: cmd.payload.note
+        event :pinged
       end
     end
 
@@ -212,12 +214,13 @@ RSpec.describe Sourced::Machine do
         initial { command OpenCart => :open }
 
         state :open do
-          command AddItem do |_items, cmd|
+          command AddItem => ItemAdded do |_items, cmd|
             event ItemAdded, sku: cmd.payload.sku, qty: cmd.payload.qty, unit_price: cmd.payload.unit_price
           end
 
-          command Checkout => :ordered do |items, _cmd|
+          command Checkout => [:ordered, CheckedOut] do |items, _cmd|
             event CheckedOut, total: items.sum { it.payload.qty * it.payload.unit_price }
+            event :ordered
           end
         end
 
@@ -256,12 +259,53 @@ RSpec.describe Sourced::Machine do
   end
 
   describe 'state classes' do
-    it 'are events typed under the runtime segment, with the partition keys and the transition attributes' do
+    it 'are events typed under the machine prefix, with the partition keys as their payload' do
       expect(CartMachine::Open).to be < Sourced::Machine::State
-      expect(CartMachine::Open.type).to eq('machine_test.cart_machine.runtime.open')
-      expect(CartMachine::Open.payload_attribute_names)
-        .to contain_exactly(:cart_id, :trigger, :source, :target, :exited, :entered)
-      expect(Sourced::Message.registry['machine_test.cart_machine.runtime.open']).to equal(CartMachine::Open)
+      expect(CartMachine::Open.type).to eq('machine_test.cart_machine.open')
+      expect(CartMachine::Open.payload_attribute_names).to contain_exactly(:cart_id)
+      expect(Sourced::Message.registry['machine_test.cart_machine.open']).to equal(CartMachine::Open)
+    end
+
+    describe 'transitions' do
+      let(:open) do
+        CartMachine.new(cart_id: 'c1').decide(OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' })).find { |e| CartMachine::Open === e }
+      end
+
+      it 'carry their transition in local metadata' do
+        expect(open.transition).to eq(Sourced::Machine::Transition.new(
+          trigger: OpenCart.type, source: 'initial', target: 'open', exited: [], entered: ['open']
+        ))
+        expect(open.metadata[:__local]).to eq(transition: open.transition)
+      end
+
+      it "can't be built without one" do
+        expect { CartMachine::Open.new(payload: { cart_id: 'c1' }) }
+          .to raise_error(Sourced::Machine::MissingTransitionError, /CartMachine::Open needs its transition/)
+        expect { CartMachine::Open.new(payload: { cart_id: 'c1' }, metadata: { channel: 'web' }) }
+          .to raise_error(Sourced::Machine::MissingTransitionError)
+      end
+
+      it 'are invalid with a malformed one' do
+        evt = CartMachine::Open.new(payload: { cart_id: 'c1' }, metadata: { __local: { transition: { trigger: 1 } } })
+        expect(evt).not_to be_valid
+      end
+
+      it "aren't copied onto messages correlated from them" do
+        command = open.correlate(Checkout.new(payload: { cart_id: 'c1' }))
+        expect(command.metadata).not_to have_key(:__local)
+        expect(open.with_metadata(channel: 'web').transition).to eq(open.transition)
+      end
+
+      it 'round-trip through the store, typed, with the rest of the metadata' do
+        store = Sourced::Store.new(Sequel.sqlite).tap(&:install!)
+        store.append(open.with_metadata(channel: 'web', actor: { id: 1, roles: %w[admin] }, tries: [1, 2]))
+        stored = store.read_all(limit: 1).messages.first
+
+        expect(stored.transition).to eq(open.transition)
+        expect(stored.metadata).to include(
+          channel: 'web', actor: { id: 1, roles: %w[admin] }, tries: [1, 2], __local: { transition: open.transition }
+        )
+      end
     end
 
     it 'are their own handles' do
@@ -283,7 +327,7 @@ RSpec.describe Sourced::Machine do
         state :awaiting_payment
       end
       expect(m::AwaitingPayment).to equal(m.declared_states[:awaiting_payment])
-      expect(m::AwaitingPayment.type).to eq("#{m.type_prefix}.runtime.awaiting_payment")
+      expect(m::AwaitingPayment.type).to eq("#{m.type_prefix}.awaiting_payment")
     end
 
     it 'take the type prefix from consumer_group, so the class can be renamed' do
@@ -292,7 +336,7 @@ RSpec.describe Sourced::Machine do
         consumer_group 'renamed.carts'
         State(:open)
       end
-      expect(m.declared_states[:open].type).to eq('renamed.carts.runtime.open')
+      expect(m.declared_states[:open].type).to eq('renamed.carts.open')
     end
 
     it 'require partition_by and consumer_group before them' do
@@ -359,21 +403,21 @@ RSpec.describe Sourced::Machine do
     end
 
     it "reject a type another message already has" do
-      Sourced::Event.define('machine_test.taken.runtime.open') { reference :cart_id, String }
+      Sourced::Event.define('machine_test.taken.open') { reference :cart_id, String }
       expect do
         Class.new(Sourced::Machine) do
           partition_by :cart_id
           consumer_group 'machine_test.taken'
           State(:open)
         end
-      end.to raise_error(Sourced::Machine::DefinitionError, /"machine_test.taken.runtime.open" is already/)
+      end.to raise_error(Sourced::Machine::DefinitionError, /"machine_test.taken.open" is already/)
     end
 
     it 'are redefined by a machine with the same group_id, as when reloading code' do
       define = -> { Class.new(Sourced::Machine) { partition_by :cart_id; consumer_group 'machine_test.reloaded'; State(:open) } }
       first = define.().declared_states[:open]
       second = define.().declared_states[:open]
-      expect(Sourced::Message.registry['machine_test.reloaded.runtime.open']).to equal(second)
+      expect(Sourced::Message.registry['machine_test.reloaded.open']).to equal(second)
       expect(second).not_to equal(first)
     end
 
@@ -459,9 +503,9 @@ RSpec.describe Sourced::Machine do
       m = machine do
         pinged = State(:pinged)
         initial do
-          command Ping => pinged | nil do |_s, cmd|
+          command Ping => pinged | nil | NoteTaken do |_s, cmd|
             event NoteTaken, note: cmd.payload.note
-            to :pinged if cmd.payload.note == 'go'
+            event :pinged if cmd.payload.note == 'go'
           end
         end
         state :pinged
@@ -479,7 +523,7 @@ RSpec.describe Sourced::Machine do
     it 'takes targets as an array of symbols' do
       m = machine do
         initial do
-          command(Ping => [:pinged, nil]) { |_s, cmd| to :pinged if cmd.payload.note == 'go' }
+          command(Ping => [:pinged, nil]) { |_s, cmd| event :pinged if cmd.payload.note == 'go' }
         end
         state :pinged
       end
@@ -489,7 +533,7 @@ RSpec.describe Sourced::Machine do
         .then(moved(m, 'machine_test.ping', from: 'initial', to: 'pinged', cart_id: 'c1'))
     end
 
-    it "raises when a union handler doesn't choose a target" do
+    it "raises when a union handler appends nothing" do
       m = machine do
         pinged = State(:pinged)
         paid = State(:paid)
@@ -501,27 +545,27 @@ RSpec.describe Sourced::Machine do
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::TransitionError, /must move to one of .*::Pinged \| .*::Paid/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /appended nothing; declare .*::Pinged \| .*::Paid \| nil to allow it/)
     end
 
     it 'raises when a handler moves to a state it did not declare' do
       m = machine do
         initial do
-          command(Ping) { |_s, _cmd| to :pinged }
+          command(Ping) { |_s, _cmd| event :pinged }
         end
         state :pinged
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::TransitionError, /moved to .*::Pinged, not one of nil/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /moves to .*::Pinged, which its declaration \(nil\) doesn't list/)
     end
 
     it 'raises when a handler moves the machine twice' do
       m = machine do
         initial do
           command(Ping => %i[pinged paid]) do |_s, _cmd|
-            to :pinged
-            to :paid
+            event :pinged
+            event :paid
           end
         end
         state :pinged
@@ -532,17 +576,38 @@ RSpec.describe Sourced::Machine do
         .to raise_error(Sourced::Machine::TransitionError, /moved the machine twice/)
     end
 
-    it 'raises when a handler appends a state as an event' do
+    it 'moves when a handler appends a state, in the order of its events' do
       m = machine do
         pinged = State(:pinged)
         initial do
-          command(Ping => pinged) { |_s, _cmd| event pinged }
+          command(Ping => pinged | NoteTaken) do |_s, cmd|
+            event pinged
+            event NoteTaken, note: cmd.payload.note
+          end
+        end
+        state :pinged
+      end
+
+      with_reactor(m, cart_id: 'c1').when(Ping, cart_id: 'c1', note: 'go')
+        .then(
+          moved(m, 'machine_test.ping', from: 'initial', to: 'pinged', cart_id: 'c1'),
+          NoteTaken.new(payload: { cart_id: 'c1', note: 'go' })
+        )
+    end
+
+    it 'raises when a handler appends a data event it did not declare' do
+      m = machine do
+        initial do
+          command(Ping => :pinged) do |_s, cmd|
+            event NoteTaken, note: cmd.payload.note
+            event :pinged
+          end
         end
         state :pinged
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::Error, /is a state; move to it with to/)
+        .to raise_error(Sourced::Machine::UndeclaredEventError, /appends .*NoteTaken, which its declaration \(.*::Pinged\) doesn't list/)
     end
 
     it 'raises when a handler appends a union of states as an event' do
@@ -557,13 +622,13 @@ RSpec.describe Sourced::Machine do
       end
 
       expect { m.new(cart_id: 'c1').decide(Ping.new(payload: { cart_id: 'c1', note: 'x' })) }
-        .to raise_error(Sourced::Machine::Error, /::Pinged \| .*::Ponged are states; move to one of them with to/)
+        .to raise_error(Sourced::Machine::Error, /::Pinged \| .*::Ponged is a union of states: append one of them/)
     end
 
     it 'raises when a data event is invalid' do
       m = machine do
         initial do
-          command(Notify => :noted) { |_s, cmd| event NoteTaken, note: cmd.payload.note }
+          command(Notify => [:noted, NoteTaken]) { |_s, cmd| event NoteTaken, note: cmd.payload.note; event :noted }
         end
         state :noted
       end
@@ -640,9 +705,7 @@ RSpec.describe Sourced::Machine do
 
     it "raises on a transition to a path that isn't in the chart" do
       instance = CartMachine.new(cart_id: 'c1')
-      stray = CartMachine::Open.new(payload: {
-        cart_id: 'c1', trigger: 'machine_test.open_cart', source: 'initial', target: 'nowhere', exited: [], entered: %w[nowhere]
-      })
+      stray = moved(CartMachine, 'machine_test.open_cart', from: 'initial', to: 'open', entered: %w[nowhere], cart_id: 'c1')
 
       expect { instance.evolve([stray]) }.to raise_error(Sourced::Machine::Error, /no state at "nowhere"/)
     end
@@ -1140,7 +1203,7 @@ RSpec.describe Sourced::Machine do
       expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /dispatches MachineTest::Expire, which no state accepts/)
     end
 
-    it 'rejects blockless timers whose commands need more than the partition keys' do
+    it "rejects blockless timers whose commands need more than the entering state's attributes" do
       timed = machine do
         initial { command OpenCart => :open }
         state(:open) do
@@ -1148,7 +1211,7 @@ RSpec.describe Sourced::Machine do
           command(AddItem) { nil }
         end
       end
-      expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /without a block, so it can't fill MachineTest::AddItem's sku, qty, unit_price/)
+      expect { timed.validate! }.to raise_error(Sourced::Machine::DefinitionError, /open's after\(60s\) dispatches MachineTest::AddItem without a block, taking .*::Open's attributes \(it enters open\), and .*::Open has no sku to fill it/)
 
       with_block = machine do
         initial { command OpenCart => :open }
@@ -1173,7 +1236,7 @@ RSpec.describe Sourced::Machine do
       end
 
       def value = TimerMachine.load(store:, cart_id: 'c1').value
-      def targets = store.read_all(limit: 50).messages.filter_map { |m| m.payload.target if TimerMachine.transition_classes.include?(m.class) }
+      def targets = store.read_all(limit: 50).messages.filter_map { |m| m.transition.target if TimerMachine.transition_classes.include?(m.class) }
 
       before do
         store.append(OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' }))
@@ -1321,7 +1384,7 @@ RSpec.describe Sourced::Machine do
 
       expect(types).to eq(%w[
         open_cart add_item checkout
-        cart_opened cart_machine.runtime.open item_added checked_out cart_machine.runtime.ordered
+        cart_opened cart_machine.open item_added checked_out cart_machine.ordered
         release_stock send_receipt
       ])
       snapshot = CartMachine.load(store:, cart_id: 'c1')
@@ -1352,7 +1415,7 @@ RSpec.describe Sourced::Machine do
         _cmd, reactor, events = Sourced.handle!(CartMachine, OpenCart.new(payload: { cart_id: 'c1', currency: 'EUR' }), store:)
 
         expect(events.map(&:class)).to eq([CartOpened, CartMachine::Open])
-        expect(events.last.payload.target).to eq('open')
+        expect(events.last.transition.target).to eq('open')
         expect(reactor.machine.value).to eq(CartMachine::Open)
       end
 

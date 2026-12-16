@@ -5,8 +5,13 @@ module Sourced
     # The chart definition DSL, and what the {Tree}, the runtime and the
     # renderers read from a definition: a machine's, or a part's. Both
     # {Machine} and {Part} extend it. Each supplies the hooks it calls:
-    # +__state_type(name)+, +__type_owner_key+ and +__chart_owner+.
+    # +__state_type(name)+ and +__type_owner_key+.
     module Definition
+      # The machine whose chart this is: a machine itself, or a part's
+      # owner. A machine's states and its parts' share it.
+      # @return [Class<Machine>]
+      def chart_owner = self
+
       # The root region: the machine's top-level states.
       # @return [Region]
       def root = @root ||= Region.new(:root, nil)
@@ -35,21 +40,28 @@ module Sourced
 
       # Declare a state: a handle naming a position in this machine's
       # chart, and the event recording a transition to it, of type
-      # +<type_prefix>.runtime.<name>+. Place it with {.state}, {.final}
-      # or {.started}.
+      # +<type_prefix>.<name>+. Place it with {.state}, {.final}
+      # or {.started}. Its payload is the partition keys, then what the
+      # block declares, as an event's:
       #
-      #   Placed = State(:placed)
+      #   Placed = State(:placed) do
+      #     attribute :amount, Integer
+      #   end
       #
       # Declare +partition_by+ and +consumer_group+ first: the class takes the
       # partition keys, and its type the prefix.
       #
       # @param name [Symbol]
       # @return [Class<State>] the same handle for the same name
-      def State(name)
+      def State(name, &block)
         name = name.to_sym
         raise DefinitionError, "#{self}: a state can't be named #{INITIAL.inspect}" if name == INITIAL
         if name.to_s.include?('.')
           raise DefinitionError, "#{self}: state names can't contain dots, got #{name.inspect}"
+        end
+
+        if block && declared_states.key?(name)
+          raise DefinitionError, "#{self}: state #{name.inspect} is already declared, so its payload can't be"
         end
 
         declared_states[name] ||= begin
@@ -57,7 +69,7 @@ module Sourced
             raise DefinitionError, "#{self}: state #{name.inspect} declared after the machine was validated"
           end
 
-          State.__generate(__state_type(name), machine: self, state_name: name)
+          State.__generate(__state_type(name), machine: self, state_name: name, &block)
         end
       end
 
@@ -175,23 +187,20 @@ module Sourced
       def __check_mountable!(at, machine)
         case machine
         in Class if machine < Part
-          return if machine.owner.equal?(__chart_owner)
+          return if machine.owner.equal?(chart_owner)
 
           raise DefinitionError,
                 "#{self}: #{at}: can't mount #{machine}: it's a part of #{machine.owner}, " \
                 "so it mounts only in #{machine.owner} or its parts"
         in Class if machine < Machine
           raise DefinitionError,
-                "#{self}: #{at}: can't mount #{machine}, a Sourced::Machine: to split #{__chart_owner}'s chart, " \
-                "make it a Sourced::Machine::Part (part_of #{__chart_owner}); to reuse it with its own partition, " \
+                "#{self}: #{at}: can't mount #{machine}, a Sourced::Machine: to split #{chart_owner}'s chart, " \
+                "make it a Sourced::Machine::Part (part_of #{chart_owner}); to reuse it with its own partition, " \
                 'start it as a child (start, starts:)'
         else
           raise DefinitionError, "#{self}: #{at}: #{machine.inspect} isn't a Sourced::Machine::Part"
         end
       end
-
-      # The machine whose chart this is: this machine, or a part's owner.
-      def __chart_owner = self
 
       # Add +mapping+ (the part's root final => our target) to +mount+.
       def __map_finals(mount, mapping)
@@ -256,18 +265,58 @@ module Sourced
         members
       end
 
-      # An +always+ or +done+ of +node+, after +declared+ (its siblings so far).
-      def __eventless(node, kind, target, guard, declared)
-        unless guard in nil | Symbol | GuardInterface
-          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: if: takes a Symbol or a #call(context), got #{guard.inspect}"
+      # A command's +if:+ and +label:+, as {CommandDef} keeps them: a
+      # +#call(machine)+, the configuration alone.
+      def __command_guard(command_class, guard, label)
+        unless guard.nil? || (guard in GuardInterface and !(guard in Symbol) and __takes_one?(guard))
+          raise DefinitionError, "#{self}: #{command_class}: if: takes a #call(machine), the configuration " \
+                                 "(a command's guard sees no context), got #{guard.inspect}"
         end
+        unless label in nil | String | Symbol
+          raise DefinitionError, "#{self}: #{command_class}: label: takes a String or a Symbol, got #{label.inspect}"
+        end
+        raise DefinitionError, "#{self}: #{command_class}: label: names a guard, and there's no if:" if label && guard.nil?
+        return {} unless guard
 
-        eventless = Eventless.build(kind == 'done' ? __own_target(target) : __target(target), guard)
+        { guard:, guard_label: (label || Eventless.label_for(guard)).to_s }
+      end
+
+      def __takes_one?(guard)
+        arity = guard.is_a?(Proc) ? guard.arity : guard.method(:call).arity
+        return true if guard.is_a?(Proc) && !guard.lambda?
+
+        arity == 1 || arity.between?(-2, -1)
+      end
+
+      # An +always+ or +done+ of +node+, after +declared+ (its siblings so far).
+      def __eventless(node, kind, target, guard, label, declared)
+        unless guard in nil | Symbol | GuardInterface and __takes_two?(guard)
+          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: if: takes a Symbol or a #call(context, machine), got #{guard.inspect}"
+        end
+        unless label in nil | String | Symbol
+          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: label: takes a String or a Symbol, got #{label.inspect}"
+        end
+        raise DefinitionError, "#{self}: #{node.label}'s #{kind}: label: names a guard, and there's no if:" if label && guard.nil?
+
+        eventless = Eventless.build(kind == 'done' ? __own_target(target) : __target(target), guard, label)
         if declared.any? { |other| !other.guarded? }
           raise DefinitionError, "#{self}: #{node.label}'s #{kind} #{eventless.target} is unreachable, after an unguarded #{kind}"
         end
 
         eventless
+      end
+
+      # Whether a guard's +call+ takes +(context, machine)+ (a proc ignores
+      # what it doesn't take).
+      def __takes_two?(guard)
+        case guard
+        in nil | Symbol then true
+        in Proc unless guard.lambda? then true
+        in Proc then guard.arity == 2 || guard.arity.between?(-3, -1)
+        else
+          arity = guard.method(:call).arity
+          arity == 2 || arity.between?(-3, -1)
+        end
       end
 
       # One of this machine's states. A Symbol names one, declaring it
@@ -277,7 +326,7 @@ module Sourced
         target = Machine.state_handle(target)
         case target
         in Class if Machine.handle?(target)
-          unless target.machine == self || target.part&.owner.equal?(__chart_owner)
+          unless target.machine == self || target.part&.owner.equal?(chart_owner)
             raise DefinitionError, "#{self}: #{target} is #{target.machine}'s state, not #{self}'s"
           end
 
@@ -303,12 +352,15 @@ module Sourced
         handle
       end
 
+      # A handler's declaration, as a {Decider}'s: +Input => outputs+, its
+      # states and data events, +nil+ for "may append nothing"; no arrow is
+      # +Input => nil+.
       # @param what [String] the macro declaring it, for errors: +command+ or +on+
-      def __command_definition(declaration, block, what: 'command', starts: nil)
-        declared, targets =
+      def __command_definition(declaration, block, what: 'command', starts: nil, guard: nil, label: nil)
+        declared, members =
           case declaration
           in Hash if declaration.size == 1
-            [declaration.keys.first, __flatten_targets(declaration.values.first)]
+            [declaration.keys.first, __flatten_outputs(declaration.values.first)]
           in Hash
             raise DefinitionError, "#{self}: invalid #{what} declaration #{declaration.inspect}"
           else
@@ -316,22 +368,40 @@ module Sourced
           end
         command_class = declared.to_message_class
         starts = __starts(starts, block, "#{what} #{command_class}")
-        if block.nil? && (targets.size > 1 || (targets == [nil] && starts.empty?))
+        targets, outputs = __split_outputs(members)
+        if block.nil? && (outputs.any? || targets.size > 1 || (targets == [nil] && starts.empty?))
           raise DefinitionError,
-                "#{self}: #{command_class} => #{targets.map { |t| t || 'nil' }.join(' | ')} " \
-                'needs a block to choose where to go'
+                "#{self}: #{command_class} => #{members.map { |t| t || 'nil' }.join(' | ')} " \
+                'needs a block to choose what to append'
         end
 
-        CommandDef.new(command_class:, targets: targets.uniq, block:, starts:)
+        CommandDef.new(command_class:, targets:, outputs:, block:, starts:, **__command_guard(command_class, guard, label))
       end
 
-      # @return [Array<State, nil>]
-      def __flatten_targets(target)
-        case target
+      # States (and +nil+) apart from data events.
+      # @return [Array(Array<State, History, nil>, Array<Class>)]
+      def __split_outputs(members)
+        outputs, targets = members.uniq.partition { |member| Class === member && !Machine.handle?(member) }
+        [targets, outputs]
+      end
+
+      # What a handler's arrow lists: states (by handle, part, Symbol or
+      # {History}), data events, and +nil+.
+      # @return [Array<State, History, Class, nil>]
+      def __flatten_outputs(declared)
+        case declared
         in nil then [nil]
-        in Targets then target.members.map { |member| member && __target(member) }
-        in Array then target.flat_map { |member| __flatten_targets(member) }
-        else [__target(target)]
+        in Targets then __flatten_outputs(declared.members)
+        in Array then declared.flat_map { |member| __flatten_outputs(member) }
+        in Plumb::ValueClass if declared.children == [nil] then [nil]
+        in Plumb::Or then declared.children.flat_map { |member| __flatten_outputs(member) }
+        in Class if Machine.handle?(declared) then [__target(declared)]
+        in Class if declared < ChildEvent
+          raise DefinitionError, "#{self}: #{declared} is a child machine's event: start children with starts:"
+        in Class if declared < Sourced::Event then [declared]
+        in Class if declared < Sourced::Message
+          raise DefinitionError, "#{self}: a handler appends events, got #{declared}"
+        else [__target(declared)]
         end
       end
 
