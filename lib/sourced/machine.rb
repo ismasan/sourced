@@ -695,6 +695,11 @@ module Sourced
       # outputs, +event+ and +nil+; the block gets +(context, event)+. Skipped
       # when replaying.
       #
+      # Another machine's state is an event like any other: +on
+      # OrderMachine::Paid => Shipping+ reacts to that machine entering
+      # +Paid+ (each time it does: a self-transition appends it again). Its
+      # own states, and its parts', aren't: they move it.
+      #
       # @overload on(event_class => outputs, &block)
       # @overload on(event_class, &block) appends nothing
       def on(declaration = nil, starts: nil, **arrow, &block)
@@ -704,8 +709,10 @@ module Sourced
         definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, what: 'on', starts:)
         event_class = definition.command_class
         case event_class
+        in Class if event_class < State && event_class.machine.send(:__chart_owner) == @machine.send(:__chart_owner)
+          raise DefinitionError, "#{@machine}: on #{event_class}: its own state; on takes another reactor's event, or another machine's state"
         in Class if event_class < State
-          raise DefinitionError, "#{@machine}: on #{event_class}: a state class; on takes another reactor's event"
+          nil
         in Class if event_class < ChildEvent
           raise DefinitionError, "#{@machine}: on #{event_class}: a child machine's event; use start … on_done or children_done"
         in Class if event_class < Sourced::Event
