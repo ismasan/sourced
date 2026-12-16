@@ -426,12 +426,13 @@ module Sourced
     # declared without one); +guard_label+ names it for rendering.
     Eventless = Data.define(:target, :guard, :guard_label) do
       # @param guard [Symbol, #call(context, machine), nil] a Symbol is sent to the domain context
+      # @param label [String, Symbol, nil] names the guard in place of the default
       # @return [Eventless]
-      def self.build(target, guard)
+      def self.build(target, guard, label = nil)
         case guard
         in nil then new(target:, guard: UNGUARDED, guard_label: nil)
-        in Symbol then new(target:, guard: ->(context, _machine) { context.public_send(guard) }, guard_label: guard.to_s)
-        in GuardInterface then new(target:, guard:, guard_label: label_for(guard))
+        in Symbol then new(target:, guard: ->(context, _machine) { context.public_send(guard) }, guard_label: (label || guard).to_s)
+        in GuardInterface then new(target:, guard:, guard_label: (label || label_for(guard)).to_s)
         end
       end
 
@@ -793,8 +794,10 @@ module Sourced
       # @param target [State, Symbol] a state of this region or an ancestor's
       # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
       #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
-      def done(target, if: nil)
-        @node.dones << @machine.send(:__eventless, @node, 'done', target, binding.local_variable_get(:if), @node.dones)
+      # @param label [String, Symbol, nil] the guard's name in charts, in place of
+      #   the Symbol's or the callable's
+      def done(target, if: nil, label: nil)
+        @node.dones << @machine.send(:__eventless, @node, 'done', target, binding.local_variable_get(:if), label, @node.dones)
       end
 
       # An eventless transition: as soon as this state is entered, and
@@ -806,18 +809,20 @@ module Sourced
       #   state Reviewing do
       #     always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
       #     always Confirmed, if: :all_confirmed?
-      #     always Shipped, if: ->(_trip, machine) { machine.in?(Paid) }
+      #     always Shipped, if: ->(_trip, machine) { machine.in?(Paid) }, label: 'paid?'
       #     always AwaitingSuppliers
       #   end
       #
       # @param target [State, Symbol]
       # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
       #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
-      def always(target, if: nil)
+      # @param label [String, Symbol, nil] the guard's name in charts, in place of
+      #   the Symbol's or the callable's
+      def always(target, if: nil, label: nil)
         raise DefinitionError, "#{@machine}: the initial position is never entered, so no always" if @node.initial?
         raise DefinitionError, "#{@machine}: final state #{@node.label} can't have always" if @node.final?
 
-        @node.always << @machine.send(:__eventless, @node, 'always', target, binding.local_variable_get(:if), @node.always)
+        @node.always << @machine.send(:__eventless, @node, 'always', target, binding.local_variable_get(:if), label, @node.always)
       end
 
       # For a part's compound state (+state SomePart+): when the part

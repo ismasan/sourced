@@ -264,12 +264,16 @@ module Sourced
       end
 
       # An +always+ or +done+ of +node+, after +declared+ (its siblings so far).
-      def __eventless(node, kind, target, guard, declared)
+      def __eventless(node, kind, target, guard, label, declared)
         unless guard in nil | Symbol | GuardInterface and __takes_two?(guard)
           raise DefinitionError, "#{self}: #{node.label}'s #{kind}: if: takes a Symbol or a #call(context, machine), got #{guard.inspect}"
         end
+        unless label in nil | String | Symbol
+          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: label: takes a String or a Symbol, got #{label.inspect}"
+        end
+        raise DefinitionError, "#{self}: #{node.label}'s #{kind}: label: names a guard, and there's no if:" if label && guard.nil?
 
-        eventless = Eventless.build(kind == 'done' ? __own_target(target) : __target(target), guard)
+        eventless = Eventless.build(kind == 'done' ? __own_target(target) : __target(target), guard, label)
         if declared.any? { |other| !other.guarded? }
           raise DefinitionError, "#{self}: #{node.label}'s #{kind} #{eventless.target} is unreachable, after an unguarded #{kind}"
         end

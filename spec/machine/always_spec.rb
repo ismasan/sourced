@@ -367,6 +367,27 @@ RSpec.describe 'Sourced::Machine always' do
         .to raise_error(Sourced::Machine::DefinitionError, /final state .*a can't have always/i)
     end
 
+    it 'names a guard by its label:' do
+      labelled = machine do
+        state(:a) do
+          always :b, if: ->(_trip, machine) { machine.in?('a') }, label: 'outcomes in'
+          always :c, if: :enough?, label: :plenty?
+        end
+        final :b
+        final :c
+      end
+
+      expect(labelled.to_h[:states]['a'][:always]).to eq([
+        { target: 'b', guard: 'outcomes in' },
+        { target: 'c', guard: 'plenty?' }
+      ])
+      expect(labelled.to_mermaid).to include('always [outcomes in]', 'always [plenty?]')
+      expect { machine { state(:a) { always :b, label: 'x' }; final :b } }
+        .to raise_error(Sourced::Machine::DefinitionError, /label: names a guard, and there's no if:/)
+      expect { machine { state(:a) { always :b, if: :enough?, label: 1 }; final :b } }
+        .to raise_error(Sourced::Machine::DefinitionError, /label: takes a String or a Symbol, got 1/)
+    end
+
     it "rejects a guard that isn't a Symbol, or can't take the context and the configuration" do
       guarded = ->(guard) { machine { state(:a) { always :b, if: guard }; final :b } }
 

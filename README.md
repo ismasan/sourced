@@ -977,7 +977,7 @@ How it runs:
     always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
     always Refused, if: :any_refused?        # a Symbol is sent to the domain context
     always Confirmed, if: AllConfirmed       # anything with #call(context, machine)
-    always Shipped, if: ->(_trip, machine) { machine.in?(Paid) } # machine: the configuration
+    always Shipped, if: ->(_trip, machine) { machine.in?(Paid) }, label: 'paid?' # machine: the configuration; label: names it in charts
     always AwaitingSuppliers
   end
   ```
