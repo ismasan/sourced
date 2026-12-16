@@ -414,22 +414,23 @@ module Sourced
       def must_start? = starts.any? && !starts.include?(nil)
     end
 
-    # What a guard is called with: the domain context.
+    # A guard: called with the domain context and the machine's
+    # configuration (its {View}).
     GuardInterface = Types::Interface[:call]
 
     # The guard of an unguarded +always+ or +done+.
-    UNGUARDED = ->(_context) { true }
+    UNGUARDED = ->(_context, _machine) { true }
 
     # A transition taken without a command (+always+, +done+), when its guard
-    # passes. +guard+ is a +#call(context)+ (+UNGUARDED+ when declared without
-    # one); +guard_label+ names it for rendering.
+    # passes. +guard+ is a +#call(context, machine)+ (+UNGUARDED+ when
+    # declared without one); +guard_label+ names it for rendering.
     Eventless = Data.define(:target, :guard, :guard_label) do
-      # @param guard [Symbol, #call(context), nil] a Symbol is sent to the domain context
+      # @param guard [Symbol, #call(context, machine), nil] a Symbol is sent to the domain context
       # @return [Eventless]
       def self.build(target, guard)
         case guard
         in nil then new(target:, guard: UNGUARDED, guard_label: nil)
-        in Symbol then new(target:, guard: ->(context) { context.public_send(guard) }, guard_label: guard.to_s)
+        in Symbol then new(target:, guard: ->(context, _machine) { context.public_send(guard) }, guard_label: guard.to_s)
         in GuardInterface then new(target:, guard:, guard_label: label_for(guard))
         end
       end
@@ -444,7 +445,8 @@ module Sourced
       end
 
       def guarded? = !guard.equal?(UNGUARDED)
-      def pass?(context) = guard.call(context)
+      # @param machine [View] the configuration
+      def pass?(context, machine) = guard.call(context, machine)
     end
 
     # What a computed timer delay is called with: the domain context.
@@ -789,7 +791,8 @@ module Sourced
       #   done Partial
       #
       # @param target [State, Symbol] a state of this region or an ancestor's
-      # @param guard [Symbol, #call, nil] +if:+, of the domain context
+      # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
+      #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
       def done(target, if: nil)
         @node.dones << @machine.send(:__eventless, @node, 'done', target, binding.local_variable_get(:if), @node.dones)
       end
@@ -801,13 +804,15 @@ module Sourced
       # timers.
       #
       #   state Reviewing do
-      #     always Cancelled, if: ->(trip) { trip.any?('cancelled') }
+      #     always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
       #     always Confirmed, if: :all_confirmed?
+      #     always Shipped, if: ->(_trip, machine) { machine.in?(Paid) }
       #     always AwaitingSuppliers
       #   end
       #
       # @param target [State, Symbol]
-      # @param guard [Symbol, #call, nil] +if:+, of the domain context
+      # @param guard [Symbol, #call, nil] +if:+: a Symbol sent to the domain
+      #   context, or a +#call(context, machine)+, +machine+ the configuration ({View})
       def always(target, if: nil)
         raise DefinitionError, "#{@machine}: the initial position is never entered, so no always" if @node.initial?
         raise DefinitionError, "#{@machine}: final state #{@node.label} can't have always" if @node.final?
@@ -2351,8 +2356,9 @@ module Sourced
 
     # The first active state with a passing +always+ moves on.
     def always_step(active)
+      view = machine
       active.each do |node|
-        eventless = node.always.find { |candidate| candidate.pass?(context) }
+        eventless = node.always.find { |candidate| candidate.pass?(context, view) }
         next unless eventless
 
         move(node, eventless.target, trigger: 'always')
@@ -2367,7 +2373,7 @@ module Sourced
       active.each do |node|
         next if node.dones.empty? || !node.regions.all? { |region| @runtime.current_node(region).final? }
 
-        eventless = node.dones.find { |candidate| candidate.pass?(context) }
+        eventless = node.dones.find { |candidate| candidate.pass?(context, machine) }
         next unless eventless
 
         move(node, eventless.target, trigger: 'done')

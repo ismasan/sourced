@@ -28,12 +28,12 @@ module MachineAlwaysTest
 
   # Guards as callables: a module and an instance.
   module AnyCancelled
-    def self.call(trip) = trip.any?('cancelled')
+    def self.call(trip, _machine) = trip.any?('cancelled')
   end
 
   class AtLeast
     def initialize(count) = @count = count
-    def call(trip) = trip.bookings.size >= @count
+    def call(trip, _machine) = trip.bookings.size >= @count
   end
 
   class GroupTripMachine < Sourced::Machine
@@ -58,7 +58,7 @@ module MachineAlwaysTest
 
     state Reviewing do
       entry(NotifyOrganiser) { |_trip, _evt| dispatch NotifyOrganiser }
-      always Cancelled, if: ->(trip) { trip.any?('cancelled') }
+      always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
       always Refused, if: :any_refused?
       always Confirmed, if: :all_confirmed?
       always AwaitingSuppliers
@@ -91,6 +91,35 @@ module MachineAlwaysTest
     end
 
     final Ready
+  end
+
+  # A guard reading the configuration: region a waits for region b.
+  class WaitingMachine < Sourced::Machine
+    partition_by :trip_id
+
+    Shipping = State(:shipping)
+    AWaiting = State(:a_waiting)
+    AShipped = State(:a_shipped)
+    BShipped = State(:b_shipped)
+    Delivered = State(:delivered)
+
+    initial { command OpenTrip => Shipping }
+
+    state Shipping do
+      region :a do
+        initial { command ShipA => AWaiting }
+        state(AWaiting) { always AShipped, if: ->(_trip, machine) { machine.in?(BShipped) } }
+        final AShipped
+      end
+      region :b do
+        initial { command ShipB => BShipped }
+        final BShipped
+      end
+
+      done Delivered
+    end
+
+    final Delivered
   end
 
   # Guarded joins, and a transient state completing a region before its join.
@@ -190,6 +219,15 @@ RSpec.describe 'Sourced::Machine always' do
         { target: 'plenty', guard: 'MachineAlwaysTest::AtLeast' },
         { target: 'awaiting_suppliers' }
       ])
+    end
+
+    it 'gives a guard the configuration' do
+      instance = decided(MA::WaitingMachine, msg(MA::OpenTrip), msg(MA::ShipA))
+      expect(instance.machine.in?(MA::WaitingMachine::AWaiting)).to be(true)
+
+      events = instance.decide(msg(MA::ShipB))
+      expect(events.map { |e| e.transition.trigger }).to eq(['machine_always_test.ship_b', 'always', 'done'])
+      expect(instance.machine.value).to eq(MA::WaitingMachine::Delivered)
     end
 
     it "runs a transient state's entry actions when it's claimed" do
@@ -329,9 +367,14 @@ RSpec.describe 'Sourced::Machine always' do
         .to raise_error(Sourced::Machine::DefinitionError, /final state .*a can't have always/i)
     end
 
-    it 'rejects guards that are neither a Symbol nor callable' do
-      expect { machine { state(:a) { always :b, if: 'nope' }; final :b } }
-        .to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context\), got "nope"/)
+    it "rejects a guard that isn't a Symbol, or can't take the context and the configuration" do
+      guarded = ->(guard) { machine { state(:a) { always :b, if: guard }; final :b } }
+
+      expect { guarded.('nope') }.to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context, machine\), got "nope"/)
+      expect { guarded.(->(trip) { trip }) }.to raise_error(Sourced::Machine::DefinitionError, /if: takes a Symbol or a #call\(context, machine\)/)
+      expect { guarded.(Module.new { def self.call(trip) = trip }) }.to raise_error(Sourced::Machine::DefinitionError, /#call\(context, machine\)/)
+      expect { guarded.(->(*) { true }) }.not_to raise_error
+      expect { guarded.(proc { |trip| trip }) }.not_to raise_error
     end
 
     it 'checks always targets as command targets' do

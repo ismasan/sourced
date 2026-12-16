@@ -300,9 +300,9 @@ module MachineAcceptanceHoliday
     def no_visas_needed? = visas_for.empty?
   end
 
-  # A guard that's neither a Symbol nor a lambda: anything with #call(context).
+  # A guard that's neither a Symbol nor a lambda: anything with #call(context, machine).
   module NothingToPrice
-    def self.call(tour) = tour.stops.empty?
+    def self.call(tour, _machine) = tour.stops.empty?
   end
 
   # The owner of the parts below, which take its partition and context.

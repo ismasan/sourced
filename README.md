@@ -974,9 +974,10 @@ How it runs:
 
   ```ruby
   state Reviewing do
-    always Cancelled, if: ->(trip) { trip.any?('cancelled') }
+    always Cancelled, if: ->(trip, _machine) { trip.any?('cancelled') }
     always Refused, if: :any_refused?        # a Symbol is sent to the domain context
-    always Confirmed, if: AllConfirmed       # anything with #call(context)
+    always Confirmed, if: AllConfirmed       # anything with #call(context, machine)
+    always Shipped, if: ->(_trip, machine) { machine.in?(Paid) } # machine: the configuration
     always AwaitingSuppliers
   end
   ```

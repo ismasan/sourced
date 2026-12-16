@@ -265,8 +265,8 @@ module Sourced
 
       # An +always+ or +done+ of +node+, after +declared+ (its siblings so far).
       def __eventless(node, kind, target, guard, declared)
-        unless guard in nil | Symbol | GuardInterface
-          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: if: takes a Symbol or a #call(context), got #{guard.inspect}"
+        unless guard in nil | Symbol | GuardInterface and __takes_two?(guard)
+          raise DefinitionError, "#{self}: #{node.label}'s #{kind}: if: takes a Symbol or a #call(context, machine), got #{guard.inspect}"
         end
 
         eventless = Eventless.build(kind == 'done' ? __own_target(target) : __target(target), guard)
@@ -275,6 +275,19 @@ module Sourced
         end
 
         eventless
+      end
+
+      # Whether a guard's +call+ takes +(context, machine)+ (a proc ignores
+      # what it doesn't take).
+      def __takes_two?(guard)
+        case guard
+        in nil | Symbol then true
+        in Proc unless guard.lambda? then true
+        in Proc then guard.arity == 2 || guard.arity.between?(-3, -1)
+        else
+          arity = guard.method(:call).arity
+          arity == 2 || arity.between?(-3, -1)
+        end
       end
 
       # One of this machine's states. A Symbol names one, declaring it
