@@ -709,7 +709,7 @@ module Sourced
         definition = @machine.send(:__command_definition, __declaration(declaration, arrow), block, what: 'on', starts:)
         event_class = definition.command_class
         case event_class
-        in Class if event_class < State && event_class.machine.send(:__chart_owner) == @machine.send(:__chart_owner)
+        in Class if event_class < State && event_class.machine.chart_owner == @machine.chart_owner
           raise DefinitionError, "#{@machine}: on #{event_class}: its own state; on takes another reactor's event, or another machine's state"
         in Class if event_class < State
           nil

@@ -5,8 +5,13 @@ module Sourced
     # The chart definition DSL, and what the {Tree}, the runtime and the
     # renderers read from a definition: a machine's, or a part's. Both
     # {Machine} and {Part} extend it. Each supplies the hooks it calls:
-    # +__state_type(name)+, +__type_owner_key+ and +__chart_owner+.
+    # +__state_type(name)+ and +__type_owner_key+.
     module Definition
+      # The machine whose chart this is: a machine itself, or a part's
+      # owner. A machine's states and its parts' share it.
+      # @return [Class<Machine>]
+      def chart_owner = self
+
       # The root region: the machine's top-level states.
       # @return [Region]
       def root = @root ||= Region.new(:root, nil)
@@ -182,23 +187,20 @@ module Sourced
       def __check_mountable!(at, machine)
         case machine
         in Class if machine < Part
-          return if machine.owner.equal?(__chart_owner)
+          return if machine.owner.equal?(chart_owner)
 
           raise DefinitionError,
                 "#{self}: #{at}: can't mount #{machine}: it's a part of #{machine.owner}, " \
                 "so it mounts only in #{machine.owner} or its parts"
         in Class if machine < Machine
           raise DefinitionError,
-                "#{self}: #{at}: can't mount #{machine}, a Sourced::Machine: to split #{__chart_owner}'s chart, " \
-                "make it a Sourced::Machine::Part (part_of #{__chart_owner}); to reuse it with its own partition, " \
+                "#{self}: #{at}: can't mount #{machine}, a Sourced::Machine: to split #{chart_owner}'s chart, " \
+                "make it a Sourced::Machine::Part (part_of #{chart_owner}); to reuse it with its own partition, " \
                 'start it as a child (start, starts:)'
         else
           raise DefinitionError, "#{self}: #{at}: #{machine.inspect} isn't a Sourced::Machine::Part"
         end
       end
-
-      # The machine whose chart this is: this machine, or a part's owner.
-      def __chart_owner = self
 
       # Add +mapping+ (the part's root final => our target) to +mount+.
       def __map_finals(mount, mapping)
@@ -324,7 +326,7 @@ module Sourced
         target = Machine.state_handle(target)
         case target
         in Class if Machine.handle?(target)
-          unless target.machine == self || target.part&.owner.equal?(__chart_owner)
+          unless target.machine == self || target.part&.owner.equal?(chart_owner)
             raise DefinitionError, "#{self}: #{target} is #{target.machine}'s state, not #{self}'s"
           end
 

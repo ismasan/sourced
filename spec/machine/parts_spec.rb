@@ -124,6 +124,13 @@ RSpec.describe Sourced::Machine::Part do
       expect(payroll::OpenMachine.owner).to be(payroll)
     end
 
+    it "shares its owner's chart_owner, nested parts included" do
+      expect(payroll.chart_owner).to be(payroll)
+      expect(pending.chart_owner).to be(payroll)
+      expect(payroll::OpenMachine.chart_owner).to be(payroll)
+      expect { Class.new(described_class).chart_owner }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)
+    end
+
     it 'takes part_of first' do
       expect { Class.new(described_class) { State(:x) } }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)
       expect { Class.new(described_class) { initial {} } }.to raise_error(Sourced::Machine::DefinitionError, /declare part_of first/)

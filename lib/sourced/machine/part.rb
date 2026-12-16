@@ -37,6 +37,11 @@ module Sourced
       # @return [Class<Machine>, nil] the machine whose chart this is part of
       def self.owner = @owner
 
+      # The machine whose chart this is: its owner (see {Definition#chart_owner}).
+      # @raise [DefinitionError] before +part_of+
+      # @return [Class<Machine>]
+      def self.chart_owner = __owner!
+
       # The part's compound state, +Part::State+: typed
       # +<owner's message_prefix>.<part_prefix>+, with the owner's
       # partition keys, and named (in paths) after +part_prefix+'s last segment.
@@ -146,7 +151,6 @@ module Sourced
         @owner || raise(DefinitionError, "#{self}: declare part_of first")
       end
 
-      private_class_method def self.__chart_owner = __owner!
 
       private_class_method def self.__default_part_prefix
         raise DefinitionError, "#{self}: an anonymous part needs part_of's prefix:" unless name
