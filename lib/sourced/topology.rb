@@ -8,8 +8,10 @@ module Sourced
     CommandNode = Struct.new(:type, :id, :name, :group_id, :group_label, :produces, :schema, keyword_init: true)
     # +transition+: a machine's state event, appended as it moves into a state.
     EventNode = Struct.new(:type, :id, :name, :group_id, :group_label, :produces, :schema, :transition, keyword_init: true)
-    # +state+: for a machine's automation, the path of the state it belongs to.
-    AutomationNode = Struct.new(:type, :id, :name, :group_id, :group_label, :consumes, :produces, :state, keyword_init: true)
+    # +states+: for a machine's automation, the paths of the states it belongs to
+    # (empty for the machine's own); one +on+ automation covers every state
+    # handling an event with the same outputs.
+    AutomationNode = Struct.new(:type, :id, :name, :group_id, :group_label, :consumes, :produces, :states, keyword_init: true)
     ReadModelNode = Struct.new(:type, :id, :name, :group_id, :group_label, :consumes, :produces, :schema, keyword_init: true)
 
     # The topology of a set of reactors, built on its first read and kept:
@@ -181,21 +183,30 @@ module Sourced
         types.each { |type| add_event_node(event_nodes, command_ids, find_event_class(type), group_id, group_label) }
       end
 
-      automation = lambda do |state, id, name, consumes, produces|
-        nodes << AutomationNode.new(type: 'automation', id: "#{id}-#{group_id}-aut", name:, group_id:, group_label:, consumes:, produces:, state:)
+      automation = lambda do |states, id, name, consumes, produces|
+        nodes << AutomationNode.new(type: 'automation', id: "#{id}-#{group_id}-aut", name:, group_id:, group_label:, consumes:, produces:,
+                                    states: Array(states))
       end
 
       dispatched_by = ->(actions) { actions.flat_map { |action| action.outputs.messages.map(&:type) } }
       transitions = machine_transitions(machine)
 
+      # One automation per event and outputs, over the states (initial
+      # positions included) whose handlers share them.
+      ons = Hash.new { |h, k| h[k] = [] }
       machine.all_nodes.each do |node|
-        # Initial positions take events too.
         node.ons.each_value do |definition|
-          event_class = definition.command_class
-          automation.call(node.path, "#{node.path}-on-#{event_class.type}", "on(#{node.path}, #{event_class.name.split('::').last})",
-                          [event_class.type], handler_produces(machine, definition))
+          produces = handler_produces(machine, definition)
+          ons[[definition.command_class, produces.sort]] << [node.path, produces]
         end
+      end
+      ons.each do |(event_class, _), handlers|
+        paths = handlers.map(&:first)
+        automation.call(paths, "#{paths.first}-on-#{event_class.type}", "on(#{paths.join(' | ')}, #{event_class.name.split('::').last})",
+                        [event_class.type], handlers.first.last)
+      end
 
+      machine.all_nodes.each do |node|
         next if node.initial?
 
         entering = [node.key.type]

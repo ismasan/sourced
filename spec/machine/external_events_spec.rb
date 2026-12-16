@@ -348,6 +348,24 @@ RSpec.describe 'Sourced::Machine external events' do
         .to have_attributes(produces: ['machine_external_events_test.warehouse_machine.receiving'])
       expect(nodes.find { |n| n.type == 'event' && n.id == 'machine_external_events_test.packed' }).not_to be_nil
     end
+
+    it 'describes the states handling an event with the same outputs as one automation' do
+      definition = Class.new(Sourced::Machine) do
+        def self.name = 'MachineExternalEventsTest::Collapsed'
+        partition_by :order_id
+        initial { command MX::PlaceOrder => :a }
+        state(:a) { command MX::Ship => :b; on MX::Noted => :done }
+        state(:b) { command MX::Ship => :c; on MX::Noted => :done }
+        state(:c) { on MX::Noted => :b }
+        final :done
+      end
+      ons = Sourced::Topology.build([definition]).select { |n| n.type == 'automation' && n.consumes == ['machine_external_events_test.noted'] }
+      expect(ons.map { |n| [n.name, n.states, n.produces] }).to eq([
+        ['on(a | b, Noted)', %w[a b], [definition::Done.type]],
+        ['on(c, Noted)', %w[c], [definition::B.type]]
+      ])
+      expect(ons.map(&:id).uniq.size).to eq(2)
+    end
   end
 
   describe 'store-backed' do
