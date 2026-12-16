@@ -364,6 +364,15 @@ module Sourced
         end
       end
 
+      # Pattern matching: whether any member matches, as each {State.===}
+      # does (a machine or configuration where it's active, or its event).
+      #
+      #   Settled = OrderMachine::Delivered | OrderMachine::Cancelled
+      #   case order
+      #   in Settled then …
+      #   end
+      def ===(other) = members.any? { |member| member === other }
+
       def to_s = members.map { |member| member.nil? ? 'nil' : member.to_s }.join(' | ')
       def inspect = to_s
     end
@@ -1023,8 +1032,12 @@ module Sourced
       #   Whether the state at +path+ (+'reserving.suppliers.hotel.holding'+) is active.
       # @overload in?(region_name, state)
       #   Whether a region named +region_name+ is active and at +state+ (or +:initial+).
+      # @overload in?(union)
+      #   Whether any state of +union+ ({Targets}, +A | B+) is active.
       def in?(*args)
         case args
+        in [Targets => union]
+          union.members.any? { |member| !member.nil? && !(member in History) && in?(member) }
         in [Class => state]
           state = Machine.state_handle(state)
           @runtime.active_nodes.any? { |node| node.key == state }

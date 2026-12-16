@@ -1080,6 +1080,17 @@ in OrderMachine::Placed then render_placed
 end
 ```
 
+A union of states matches where any of them is active, so it can be named once and matched by its constant (or pinned, `in ^settled`):
+
+```ruby
+Settled = OrderMachine::Shipped | OrderMachine::Cancelled
+
+case order
+in Settled then render_settled
+in OrderMachine::Placed then render_placed
+end
+```
+
 A region that isn't active doesn't match. Region names are unique within a machine, but a part's own regions are named in the part, so two active regions can share a name, ex. a part mounted twice: a pattern naming it raises `Sourced::Machine::AmbiguousRegionError` (match by path, with `in?(path)`). State classes still match their events as classes do (`OrderMachine::Placed === event`).
 
 `OrderMachine.at(paths, context, **partition_values)` is an instance at the given paths, on the given context, to decide commands against a configuration stored as paths without loading the machine's history. Handlers run as they do on any instance: keep the paths it moves to and its context, and the events it returns if you want them.
