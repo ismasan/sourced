@@ -2304,7 +2304,7 @@ module Sourced
     # @return [Array<Array>]
     def select_rows(stmt, binds = {})
       rows = nil
-      db.execute(stmt, arguments: binds) do |result|
+      db.execute(stmt, arguments: text_binds(binds)) do |result|
         rows = result.to_a
       ensure
         result.reset
@@ -2319,13 +2319,26 @@ module Sourced
     # the database's writes.
     #
     # @return [Integer] rows changed
-    def update_rows(stmt, binds) = db.execute_dui(stmt, arguments: binds)
+    def update_rows(stmt, binds) = db.execute_dui(stmt, arguments: text_binds(binds))
 
     # Run an INSERT (see {#select_rows}), in its turn among the database's
     # writes.
     #
     # @return [Integer] the inserted row's id
-    def insert_row(stmt, binds) = db.execute_insert(stmt, arguments: binds)
+    def insert_row(stmt, binds) = db.execute_insert(stmt, arguments: text_binds(binds))
+
+    # +binds+ with binary (ASCII-8BIT) Strings as UTF-8. SQLite binds a
+    # binary String as a BLOB, which never equals the TEXT the store holds,
+    # and Ruby gives binary Strings for input read as bytes (ex. Rack's path
+    # params). The store binds no BLOBs.
+    #
+    # @param binds [Hash{Symbol => Object}]
+    # @return [Hash{Symbol => Object}] +binds+ itself when it holds none
+    def text_binds(binds)
+      return binds unless binds.any? { |_, v| String === v && v.encoding == Encoding::BINARY }
+
+      binds.transform_values { |v| String === v && v.encoding == Encoding::BINARY ? v.dup.force_encoding(Encoding::UTF_8) : v }
+    end
 
     # The id of the key pair +name+ = +value+, or nil when there's none.
     #

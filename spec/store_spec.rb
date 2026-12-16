@@ -859,6 +859,19 @@ RSpec.describe Sourced::Store do
       expect(results.first.payload.device_id).to eq('dev-1')
     end
 
+    it 'reads by a binary key value as text' do
+      selector = Sourced::Selector[StoreTestMessages::DeviceRegistered].by(:device_id).bind(device_id: 'dev-1'.b)
+      results, = store.read(selector)
+      expect(results.map { |m| m.payload.device_id }).to eq(['dev-1'])
+    end
+
+    it 'indexes a binary key value as text' do
+      store.append(StoreTestMessages::DeviceRegistered.new(payload: { device_id: 'dev-3'.b, name: 'Sensor C' }))
+      selector = Sourced::Selector[StoreTestMessages::DeviceRegistered].by(:device_id).bind(device_id: 'dev-3')
+      results, = store.read(selector)
+      expect(results.map { |m| m.payload.name }).to eq(['Sensor C'])
+    end
+
     it 'reads several types' do
       selector = Sourced::Selector[StoreTestMessages::DeviceRegistered, StoreTestMessages::DeviceBound]
         .by(:device_id).bind(device_id: 'dev-1')
